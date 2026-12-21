@@ -2498,7 +2498,7 @@ pub(super) struct PositionNotice {
 /// Environment switch adopting venue positions without opening evidence at recovery (`1` or
 /// `true`), read once per process. For a runtime taking over an account whose positions another
 /// system opened; see [`PrivateState::opening_with`].
-pub const ADOPT_UNPROVEN_POSITIONS_ENV: &str = "NAUTILUS_KALSHI_ADOPT_UNPROVEN_POSITIONS";
+pub(super) const ADOPT_UNPROVEN_POSITIONS_ENV: &str = "NAUTILUS_KALSHI_ADOPT_UNPROVEN_POSITIONS";
 
 fn adopt_unproven_positions() -> bool {
     static ADOPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
