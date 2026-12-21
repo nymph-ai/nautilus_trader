@@ -16,7 +16,10 @@
 use anyhow::Context;
 use nautilus_core::{UnixNanos, datetime::try_datetime_to_unix_nanos};
 use nautilus_model::{
-    enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
+    enums::{
+        AvgPxReconciliation, LiquiditySide, OrderSide, OrderStatus, OrderType, PositionSide,
+        TimeInForce,
+    },
     events::OrderEventAny,
     identifiers::{AccountId, ClientOrderId, TradeId, VenueOrderId},
     instruments::BinaryOption,
@@ -346,10 +349,30 @@ pub(super) fn position(
         ts_init,
         None,
         None,
-        None,
-    );
+        opening_yes_price(signed, value.market_exposure_dollars.0),
+    )
+    // The venue's cost basis is not a fill-by-fill average: it prices a position adopted from
+    // flat, and is never compared with a cached position's average.
+    .with_avg_px_open_reconciliation(AvgPxReconciliation::OpeningOnly);
 
     Ok(report)
+}
+
+/// The YES price that opened a position, from the venue's cost of holding it.
+///
+/// `market_exposure_dollars` is what the current contracts cost: YES contracts for a long, NO
+/// contracts (at one minus the YES price) for a short. `None` when flat or outside (0, 1).
+fn opening_yes_price(signed: Decimal, exposure: Decimal) -> Option<Decimal> {
+    if signed.is_zero() {
+        return None;
+    }
+    let per_contract = exposure.checked_div(signed.abs())?;
+    let yes = if signed > Decimal::ZERO {
+        per_contract
+    } else {
+        Decimal::ONE - per_contract
+    };
+    (yes > Decimal::ZERO && yes < Decimal::ONE).then_some(yes.normalize())
 }
 
 pub(super) fn quantity(value: FixedPoint, precision: u8) -> anyhow::Result<Quantity> {
@@ -444,12 +467,33 @@ mod tests {
         );
         assert_eq!(report.ts_init, UnixNanos::from(543));
         assert_eq!(report.venue_position_id, None);
-        assert_eq!(report.avg_px_open, None);
+        assert_eq!(
+            report.avg_px_open,
+            opening_yes_price(value.position_fp.0, value.market_exposure_dollars.0)
+        );
         assert_eq!(
             report.avg_px_open_reconciliation,
-            AvgPxReconciliation::default()
+            AvgPxReconciliation::OpeningOnly
         );
         assert_eq!(report.avg_px_open_precision, None);
+    }
+
+    #[rstest]
+    #[case("-2.00", "1.94", Some("0.03"))]
+    #[case("-1.00", "0.95", Some("0.05"))]
+    #[case("4.00", "1.20", Some("0.3"))]
+    #[case("0.00", "0.00", None)]
+    #[case("-2.00", "2.00", None)]
+    #[case("3.00", "0.00", None)]
+    fn opening_price_is_the_yes_price_the_holding_cost(
+        #[case] signed: &str,
+        #[case] exposure: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        assert_eq!(
+            opening_yes_price(signed.parse().unwrap(), exposure.parse().unwrap()),
+            expected.map(|price| price.parse::<Decimal>().unwrap())
+        );
     }
 
     #[rstest]
