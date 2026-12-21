@@ -740,3 +740,9 @@ similar_names = "allow" # Domain terms like trade/trader and side/size are inten
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(madsim)'] }
 unreachable_pub = "deny"
 unknown_lints = "allow" # Tolerate nightly-only clippy lint names in crate attributes on the pinned stable toolchain
+
+# nymph-ai fork: release semantics sized for a GitHub-hosted runner (4 vCPU, 16 GB).
+[profile.nymph]
+inherits = "release"
+lto = "thin"
+codegen-units = 16

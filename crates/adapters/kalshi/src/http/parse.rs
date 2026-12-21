@@ -248,11 +248,38 @@ pub fn parse_instrument(
     Ok(instrument)
 }
 
+/// Environment switch admitting `MECNET` and `DIRECNET` events (`1` or `true`), read once per
+/// process.
+///
+/// Kalshi treats a market in such an event as an ordinary USD 1 binary for a single resting order;
+/// collateral return only lowers the venue's collateral when one account holds several outcomes of
+/// the event. The adapter's account model does not apply that netting, so with the switch on it
+/// overstates collateral for multi-outcome holdings. Strategies that hold several outcomes of one
+/// netted event see less free cash than the venue reports. Unknown collateral types stay rejected.
+pub const ADMIT_NETTED_COLLATERAL_ENV: &str = "NAUTILUS_KALSHI_ADMIT_NETTED_COLLATERAL";
+
+fn admit_netted_collateral() -> bool {
+    static ADMIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ADMIT.get_or_init(|| {
+        std::env::var(ADMIT_NETTED_COLLATERAL_ENV)
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+    })
+}
+
+/// Returns whether an event's collateral behavior is admitted under the given netting policy.
+fn collateral_admitted(kind: &CollateralReturnType, admit_netted: bool) -> bool {
+    match kind {
+        CollateralReturnType::None => true,
+        CollateralReturnType::Mecnet | CollateralReturnType::Direcnet => admit_netted,
+        CollateralReturnType::Other(_) => false,
+    }
+}
+
 pub(crate) fn supported_market(market: &Market, event: &Event) -> bool {
     market.market_type == MarketType::Binary
         && market.notional_value_dollars.0 == Decimal::ONE
         && market.settlement_bounds_type == SettlementBoundsType::Default
-        && event.collateral_return_type == CollateralReturnType::None
+        && collateral_admitted(&event.collateral_return_type, admit_netted_collateral())
         && !matches!(&market.settlement_floor_dollars, Field::Value(v) if v.0 != Decimal::ZERO)
         && !matches!(&market.mve_collection_ticker, Field::Value(v) if !v.is_empty())
         && !matches!(&market.mve_selected_legs, Field::Value(v) if !v.is_empty())
@@ -306,4 +333,27 @@ pub fn parse_instrument_close(
         ts_event,
         ts_init,
     )))
+}
+
+#[cfg(test)]
+mod collateral_tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case(CollateralReturnType::None, false, true)]
+    #[case(CollateralReturnType::None, true, true)]
+    #[case(CollateralReturnType::Direcnet, false, false)]
+    #[case(CollateralReturnType::Direcnet, true, true)]
+    #[case(CollateralReturnType::Mecnet, false, false)]
+    #[case(CollateralReturnType::Mecnet, true, true)]
+    #[case(CollateralReturnType::Other("future".to_owned()), true, false)]
+    fn test_collateral_admission_policy(
+        #[case] kind: CollateralReturnType,
+        #[case] admit_netted: bool,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(collateral_admitted(&kind, admit_netted), expected);
+    }
 }
