@@ -1865,6 +1865,20 @@ impl PrivateState {
     }
 
     fn opening(&self, id: InstrumentId, net: Decimal, delta: Decimal) -> anyhow::Result<Decimal> {
+        self.opening_with(id, net, delta, adopt_unproven_positions())
+    }
+
+    /// With `adopt_unproven`, a position this state has never held evidence for (no cached
+    /// position, or only a restored order's zero seed) opens at the venue's net less the fills
+    /// being applied, instead of failing with `KALSHI_OPENING_CONTEXT_REQUIRED`. A retained
+    /// position that disagrees still fails.
+    fn opening_with(
+        &self,
+        id: InstrumentId,
+        net: Decimal,
+        delta: Decimal,
+        adopt_unproven: bool,
+    ) -> anyhow::Result<Decimal> {
         let opening = net
             .checked_sub(delta)
             .context("initial position overflow")?;
@@ -1872,6 +1886,10 @@ impl PrivateState {
         let prior = self.positions.get(&id);
         if !prior.map_or(opening.is_zero(), |prior| *prior == opening) {
             if prior.is_none() || !self.positions_ts.contains_key(&id) {
+                if adopt_unproven {
+                    log::warn!("Adopting venue position {id} at {opening} without opening evidence");
+                    return Ok(opening);
+                }
                 return Err(RecoveryContextError::Position.into());
             }
 
@@ -2475,6 +2493,19 @@ pub(super) struct PositionNotice {
     volume: Decimal,
     economics: Option<PositionEconomics>,
     sequence: u64,
+}
+
+/// Environment switch adopting venue positions without opening evidence at recovery (`1` or
+/// `true`), read once per process. For a runtime taking over an account whose positions another
+/// system opened; see [`PrivateState::opening_with`].
+pub const ADOPT_UNPROVEN_POSITIONS_ENV: &str = "NAUTILUS_KALSHI_ADOPT_UNPROVEN_POSITIONS";
+
+fn adopt_unproven_positions() -> bool {
+    static ADOPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ADOPT.get_or_init(|| {
+        std::env::var(ADOPT_UNPROVEN_POSITIONS_ENV)
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+    })
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -5960,6 +5991,38 @@ mod tests {
         assert_eq!(
             state.positions.get(&instrument.id),
             restored_order.then_some(&Decimal::ZERO)
+        );
+    }
+
+    #[rstest]
+    #[case::absent(false)]
+    #[case::restored_order_only(true)]
+    fn unproven_opening_is_adopted_when_enabled(#[case] restored_order: bool) {
+        let instrument = instrument();
+        let mut state = PrivateState::new();
+        if restored_order {
+            state.restore(submitted(&instrument, OrderSide::Buy, "client-a"));
+        }
+        state.seed_positions([]).unwrap();
+
+        let opening = state
+            .opening_with(instrument.id, Decimal::TWO, Decimal::ONE, true)
+            .unwrap();
+        assert_eq!(opening, Decimal::ONE);
+    }
+
+    #[rstest]
+    fn retained_opening_mismatch_fails_even_when_adopting() {
+        let instrument = instrument();
+        let mut state = PrivateState::new();
+        state
+            .seed_positions([(instrument.id, Decimal::ONE, UnixNanos::from(123))])
+            .unwrap();
+
+        assert!(
+            state
+                .opening_with(instrument.id, Decimal::TWO, Decimal::ZERO, true)
+                .is_err()
         );
     }
 

@@ -42,7 +42,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - name: Mark the version as the fork's
         working-directory: python
-        run: sed -i 's/^version = "2.0.0rc11"$/version = "2.0.0rc11+nymph.1"/' pyproject.toml && grep -n '^version' pyproject.toml
+        run: sed -i 's/^version = "2.0.0rc11"$/version = "2.0.0rc11+nymph.2"/' pyproject.toml && grep -n '^version' pyproject.toml
       - name: Build wheel
         working-directory: python
         env:
