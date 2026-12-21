@@ -741,7 +741,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(madsim)'] }
 unreachable_pub = "deny"
 unknown_lints = "allow" # Tolerate nightly-only clippy lint names in crate attributes on the pinned stable toolchain
 
-# nymph-ai fork: release semantics sized for a GitHub-hosted runner (4 vCPU, 16 GB).
+# nymph-ai fork: release semantics with thin LTO, for the monorepo's Bazel build on BuildBuddy.
 [profile.nymph]
 inherits = "release"
 lto = "thin"
