@@ -2125,11 +2125,10 @@ async fn a_dropped_connection_is_restored_with_its_markets() {
         client.subscribe_quotes(quotes(second)).unwrap();
         while peer.command().await["cmd"] != "update_subscription" {}
 
+        peer.request_paths.lock().unwrap().clear();
         peer.actions
             .send(("close".into(), serde_json::json!({})))
             .unwrap();
-        while peer.command().await["cmd"] != "closed" {}
-        peer.request_paths.lock().unwrap().clear();
         let mut commands = vec![peer.command().await, peer.command().await];
         commands.sort_by_key(|command| command["params"]["channels"][0].to_string());
         assert_eq!(
