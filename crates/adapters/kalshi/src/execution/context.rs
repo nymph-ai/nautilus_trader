@@ -79,6 +79,7 @@ pub struct PrivateState {
     pub(super) external_leaves: HashMap<(InstrumentId, OrderSide), Decimal>,
     positions_ts: HashMap<InstrumentId, UnixNanos>,
     positions_initialized: bool,
+    positions_unproven: HashMap<InstrumentId, (Decimal, UnixNanos)>,
     notices_fills: HashMap<TradeId, FillNotice>,
     covered_fills: HashMap<InstrumentId, UnixNanos>,
     notices_orders: HashMap<VenueOrderId, OrderNotice>,
@@ -119,6 +120,7 @@ impl PrivateState {
             external_leaves: HashMap::new(),
             positions_ts: HashMap::new(),
             positions_initialized: false,
+            positions_unproven: HashMap::new(),
             notices_fills: HashMap::new(),
             covered_fills: HashMap::new(),
             notices_orders: HashMap::new(),
@@ -1820,7 +1822,7 @@ impl PrivateState {
     }
 
     pub(super) fn openings(
-        &self,
+        &mut self,
         plans: &[OrderPlan],
         positions: &[MarketPosition],
         settlements: &[Settlement],
@@ -1864,20 +1866,31 @@ impl PrivateState {
         Ok(openings)
     }
 
-    fn opening(&self, id: InstrumentId, net: Decimal, delta: Decimal) -> anyhow::Result<Decimal> {
-        self.opening_with(id, net, delta, adopt_unproven_positions())
+    fn opening(
+        &mut self,
+        id: InstrumentId,
+        net: Decimal,
+        delta: Decimal,
+    ) -> anyhow::Result<Decimal> {
+        let now = get_atomic_clock_realtime().get_time_ns();
+        self.opening_with(id, net, delta, adopt_unproven_positions(), now)
     }
 
     /// With `adopt_unproven`, a position this state has never held evidence for (no cached
     /// position, or only a restored order's zero seed) opens at the venue's net less the fills
     /// being applied, instead of failing with `KALSHI_OPENING_CONTEXT_REQUIRED`. A retained
     /// position that disagrees still fails.
+    ///
+    /// Recovery reads fills before positions, so a fill between the two reads looks like a position
+    /// without evidence. Adoption therefore waits until the same opening has stood unexplained for
+    /// [`ADOPT_UNPROVEN_AFTER_NS`]; until then recovery fails and retries.
     fn opening_with(
-        &self,
+        &mut self,
         id: InstrumentId,
         net: Decimal,
         delta: Decimal,
         adopt_unproven: bool,
+        now: UnixNanos,
     ) -> anyhow::Result<Decimal> {
         let opening = net
             .checked_sub(delta)
@@ -1887,6 +1900,18 @@ impl PrivateState {
         if !prior.map_or(opening.is_zero(), |prior| *prior == opening) {
             if prior.is_none() || !self.positions_ts.contains_key(&id) {
                 if adopt_unproven {
+                    let since = match self.positions_unproven.get(&id) {
+                        Some((seen, since)) if *seen == opening => *since,
+                        _ => {
+                            self.positions_unproven.insert(id, (opening, now));
+                            now
+                        }
+                    };
+                    anyhow::ensure!(
+                        now.as_u64().saturating_sub(since.as_u64()) >= ADOPT_UNPROVEN_AFTER_NS,
+                        "venue position {id} at {opening} awaits its fills or adoption"
+                    );
+                    self.positions_unproven.remove(&id);
                     log::warn!("Adopting venue position {id} at {opening} without opening evidence");
                     return Ok(opening);
                 }
@@ -1896,6 +1921,7 @@ impl PrivateState {
             anyhow::bail!("position cycle lacks cached opening authority");
         }
 
+        self.positions_unproven.remove(&id);
         Ok(opening)
     }
 
@@ -2499,6 +2525,10 @@ pub(super) struct PositionNotice {
 /// `true`), read once per process. For a runtime taking over an account whose positions another
 /// system opened; see [`PrivateState::opening_with`].
 pub(super) const ADOPT_UNPROVEN_POSITIONS_ENV: &str = "NAUTILUS_KALSHI_ADOPT_UNPROVEN_POSITIONS";
+
+/// How long an unexplained opening must stand before it is adopted: well past the venue's lag
+/// between a fill reaching its positions and its fills.
+const ADOPT_UNPROVEN_AFTER_NS: u64 = 10_000_000_000;
 
 fn adopt_unproven_positions() -> bool {
     static ADOPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -6005,10 +6035,45 @@ mod tests {
         }
         state.seed_positions([]).unwrap();
 
-        let opening = state
-            .opening_with(instrument.id, Decimal::TWO, Decimal::ONE, true)
-            .unwrap();
-        assert_eq!(opening, Decimal::ONE);
+        let seen = UnixNanos::from(1);
+        let due = UnixNanos::from(1 + ADOPT_UNPROVEN_AFTER_NS);
+        let mut open = |ts| state.opening_with(instrument.id, Decimal::TWO, Decimal::ONE, true, ts);
+
+        let error = open(seen).unwrap_err();
+        assert!(error.downcast_ref::<RecoveryContextError>().is_none());
+        assert!(open(UnixNanos::from(ADOPT_UNPROVEN_AFTER_NS)).is_err());
+        assert_eq!(open(due).unwrap(), Decimal::ONE);
+    }
+
+    #[rstest]
+    fn position_read_ahead_of_its_fill_is_not_adopted() {
+        let instrument = instrument();
+        let mut state = PrivateState::new();
+        state.restore(submitted(&instrument, OrderSide::Sell, "client-a"));
+        state.seed_positions([]).unwrap();
+        let net = Decimal::from(-6);
+        let first = UnixNanos::from(1);
+        let late = UnixNanos::from(2 + 2 * ADOPT_UNPROVEN_AFTER_NS);
+
+        // The position shows the fill, the fills do not yet
+        assert!(
+            state
+                .opening_with(instrument.id, net, Decimal::ZERO, true, first)
+                .is_err()
+        );
+        // The next pass reads both: the cycle opened flat
+        assert_eq!(
+            state
+                .opening_with(instrument.id, net, net, true, UnixNanos::from(2))
+                .unwrap(),
+            Decimal::ZERO
+        );
+        // An explained opening clears the wait, so a later race starts its own
+        assert!(
+            state
+                .opening_with(instrument.id, net, Decimal::ZERO, true, late)
+                .is_err()
+        );
     }
 
     #[rstest]
@@ -6021,7 +6086,13 @@ mod tests {
 
         assert!(
             state
-                .opening_with(instrument.id, Decimal::TWO, Decimal::ZERO, true)
+                .opening_with(
+                    instrument.id,
+                    Decimal::TWO,
+                    Decimal::ZERO,
+                    true,
+                    UnixNanos::from(u64::MAX),
+                )
                 .is_err()
         );
     }
