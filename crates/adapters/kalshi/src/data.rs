@@ -1097,11 +1097,25 @@ impl Session {
         startup: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     ) {
         let mut startup = Some(startup);
-        let result = self
-            .receive(&mut receiver, &cancellation, &mut startup)
-            .await;
+        let result = loop {
+            let result = self
+                .receive(&mut receiver, &cancellation, &mut startup)
+                .await;
+            self.connected.store(false, Ordering::Release);
 
-        self.connected.store(false, Ordering::Release);
+            let Err(e) = &result else { break result };
+            if startup.is_some() || self.sender.is_closed() || cancellation.is_cancelled() {
+                break result;
+            }
+
+            log::warn!("Kalshi data stream lost, reconnecting: {e:#}");
+            if !self.ws_client.restore(&cancellation).await {
+                break Ok(());
+            }
+
+            log::info!("Kalshi data stream reconnected");
+        };
+
         self.books.stop(false);
 
         if let Some(startup) = startup {
@@ -1160,6 +1174,10 @@ impl Session {
                 },
                 _ = health_tick.tick() => {
                     anyhow::ensure!(!self.sender.is_closed(), "data event receiver closed");
+                    anyhow::ensure!(
+                        startup.is_some() || !self.ws_client.is_closed(),
+                        "WebSocket closed"
+                    );
                     self.books.monitor(&self.ws_client, &self.tasks);
                     if startup.is_none() {
                         for id in self.admissions.take_pending() {
@@ -1200,11 +1218,11 @@ impl Session {
                 RecoveryAction::Dispatch => {}
             }
 
-            if matches!(&event, KalshiWsEvent::Ready { .. })
-                && let Some(startup) = startup.take()
-            {
+            if matches!(&event, KalshiWsEvent::Ready { .. }) {
                 self.connected.store(true, Ordering::Release);
-                let _ = startup.send(Ok(()));
+                if let Some(startup) = startup.take() {
+                    let _ = startup.send(Ok(()));
+                }
             }
 
             self.dispatch_event(
@@ -1334,6 +1352,18 @@ impl Session {
                 log::warn!("Kalshi market {id} not admitted: {e}");
                 self.admissions.remove(id);
                 Ok(scheduler.forget(id))
+            }
+            // Nor may one the venue no longer serves: keep its last definition and ask again later
+            Err(e)
+                if e.chain()
+                    .any(|cause| cause.downcast_ref::<KalshiHttpError>().is_some()) =>
+            {
+                let (delay, finished) = scheduler.on_transient_failure(id);
+                log::error!(
+                    "Kalshi market {id} could not be read, retrying in {}ms: {e:#}",
+                    delay.as_millis()
+                );
+                Ok(finished)
             }
             Err(e) => Err(e),
         }
@@ -3816,7 +3846,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn settlement_recheck_coalesces_with_other_reads_and_permanent_http_error_stops_stream() {
+    async fn settlement_recheck_coalesces_with_other_reads_and_permanent_http_error_is_retried() {
         let peer = peer::Peer::new().await;
         let fixtures: Value =
             serde_json::from_str(include_str!("../test_data/instruments.json")).unwrap();
@@ -3881,7 +3911,7 @@ mod tests {
 
         // 1. Hold REST while a settled frame, a follow-up lifecycle notification, and a full scan
         // overlap on `first`: must coalesce rather than launching overlapping REST calls for `first`.
-        // 2. While `first`'s settlement recheck is running, a permanent HTTP 404 stops the stream.
+        // 2. While `first`'s settlement recheck is running, a permanent HTTP 400 is retried and the stream goes on.
         let run = async {
             tokio::select! {
                 res = session.receive(&mut receiver, &cancellation, &mut startup) => res,
@@ -3942,20 +3972,21 @@ mod tests {
                     .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
                 peer.wait_requests(baseline + 9).await;
 
-                // Inject a permanent 400 for `first`'s scheduled settlement recheck (250ms later) and
-                // confirm the settlement recheck error stops the session stream.
+                // Inject a permanent 400 for `first`'s scheduled settlement recheck (250ms later).
                 peer.fail_status.store(400, Ordering::SeqCst);
                 peer.fail_requests.store(1, Ordering::SeqCst);
+                while peer.fail_requests.load(Ordering::SeqCst) > 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let failed = peer.requests.load(Ordering::SeqCst);
+                peer.wait_requests(failed + 1).await;
+                cancellation.cancel();
             })
         })
         .await
         .unwrap();
 
-        let err = res.expect_err("permanent 400 on settlement recheck must stop the stream");
-        assert!(
-            err.to_string().contains("400"),
-            "expected permanent 400 error, was: {err:#}",
-        );
+        res.expect("one market's permanent 400 must not stop the stream");
     }
 
     #[tokio::test]

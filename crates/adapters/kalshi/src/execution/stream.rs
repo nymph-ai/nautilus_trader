@@ -128,7 +128,20 @@ impl PrivateStream {
                     Some(_) => false,
                     None => break,
                 },
-                _ = interval.tick() => self.ws_client.is_active(),
+                _ = interval.tick() => {
+                    // Before startup the connecting client owns the transport and its failure
+                    if startup.is_none() && self.ws_client.is_closed() {
+                        self.invalidate();
+                        log::warn!("Kalshi private stream lost, reconnecting");
+                        if !self.ws_client.restore(&cancellation).await {
+                            break;
+                        }
+
+                        log::info!("Kalshi private stream reconnected");
+                    }
+
+                    self.ws_client.is_active()
+                },
             };
 
             if !recover {

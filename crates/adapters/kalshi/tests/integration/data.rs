@@ -2103,3 +2103,54 @@ async fn lifecycle_batches_report_partial_acceptance_and_preserve_demand(
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn a_dropped_connection_is_restored_with_its_markets() {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let mut peer = Peer::new().await;
+        let (first, second) = (ids()[0], ids()[1]);
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut client = KalshiDataClient::new(
+            *KALSHI_CLIENT_ID,
+            peer.config.clone(),
+            vec![first],
+            sender.into(),
+        )
+        .unwrap();
+        client.subscribe_quotes(quotes(first)).unwrap();
+        client.connect().await.unwrap();
+        assert_eq!(definition(&mut events).await.id, first);
+        client.subscribe_instrument(admission(second)).unwrap();
+        assert_eq!(definition(&mut events).await.id, second);
+        client.subscribe_quotes(quotes(second)).unwrap();
+        while peer.command().await["cmd"] != "update_subscription" {}
+
+        peer.actions
+            .send(("close".into(), serde_json::json!({})))
+            .unwrap();
+        while peer.command().await["cmd"] != "closed" {}
+        let mut commands = vec![peer.command().await, peer.command().await];
+        commands.sort_by_key(|command| command["params"]["channels"][0].to_string());
+        assert_eq!(
+            commands[1]["params"]["market_tickers"],
+            serde_json::json!([first.symbol.as_str(), second.symbol.as_str()])
+        );
+        nautilus_common::testing::wait_until_async(
+            || async { client.is_connected() },
+            Duration::from_secs(5),
+        )
+        .await;
+
+        while events.try_recv().is_ok() {}
+        peer.emit("ticker", second, false);
+        loop {
+            if let DataEvent::Data(Data::Quote(tick)) = events.recv().await.unwrap() {
+                assert_eq!(tick.instrument_id, second);
+                break;
+            }
+        }
+        client.disconnect().await.unwrap();
+    })
+    .await
+    .unwrap();
+}

@@ -77,6 +77,9 @@ impl KalshiWsEvent {
     }
 }
 
+const RESTORE_DELAY: Duration = Duration::from_secs(1);
+const MAX_RESTORE_DELAY: Duration = Duration::from_secs(60);
+
 /// One multiplexed Predictions connection with reference-counted subscription intent.
 ///
 /// Subscription calls record intent; events report venue confirmation or failure.
@@ -247,6 +250,46 @@ impl KalshiWebSocketClient {
                 .ws_client
                 .as_ref()
                 .is_some_and(|ws_client| ws_client.is_active())
+    }
+
+    /// Whether a connection was made and has ended, by the venue, the network or a failed command.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.inner
+            .state
+            .lock()
+            .expect("client state lock is not poisoned")
+            .ws_client
+            .as_ref()
+            .is_some_and(|ws_client| ws_client.is_closed())
+    }
+
+    /// Replaces an ended connection with a freshly signed one that restores retained intent,
+    /// waiting longer after each failure. Returns false once cancelled.
+    pub(crate) async fn restore(&self, cancellation: &CancellationToken) -> bool {
+        let mut delay = RESTORE_DELAY;
+        loop {
+            let attempt = async {
+                time::sleep(delay).await;
+                self.stop().await?;
+                self.connect().await
+            };
+            let result = tokio::select! {
+                biased;
+                () = cancellation.cancelled() => return false,
+                result = attempt => result,
+            };
+
+            match result {
+                Ok(()) => return true,
+                Err(e) => {
+                    delay = (delay * 2).min(MAX_RESTORE_DELAY);
+                    log::warn!(
+                        "Kalshi WebSocket reconnect failed, retrying in {}s: {e}",
+                        delay.as_secs()
+                    );
+                }
+            }
+        }
     }
 
     pub(crate) fn connection_epoch(&self) -> Option<(u64, u64)> {
