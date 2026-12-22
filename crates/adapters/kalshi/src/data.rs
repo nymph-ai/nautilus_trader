@@ -178,6 +178,12 @@ impl Admissions {
         std::mem::take(&mut self.lock().pending)
     }
 
+    /// A reconnected session schedules every admitted market again.
+    fn requeue(&self) {
+        let mut state = self.lock();
+        state.pending = state.ids.clone();
+    }
+
     fn drain(&self) -> Vec<InstrumentId> {
         std::mem::take(&mut *self.lock()).ids
     }
@@ -1113,6 +1119,7 @@ impl Session {
                 break Ok(());
             }
 
+            self.admissions.requeue();
             log::info!("Kalshi data stream reconnected");
         };
 
@@ -2211,24 +2218,34 @@ mod tests {
                         Duration::from_secs(3),
                     )
                     .await;
+                    assert_eq!(peer.requests.load(Ordering::SeqCst), baseline + 4);
+                    assert!(events.try_recv().is_err());
                     market["status"] = "finalized".into();
+                    market["updated_time"] = "2026-10-17T03:45:02.123456Z".into();
                     market["settlement_value_dollars"] = "0.67".into();
                     market["settlement_ts"] = "2026-10-17T03:45:01.987654Z".into();
                     *peer.market.lock().unwrap() = Some(market);
                     peer.response_gate
                         .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
-                    wait_until_async(
-                        || async { client.session_tasks.all_finished() },
-                        Duration::from_secs(3),
-                    )
-                    .await;
+
+                    // The restored connection reads the settlement the lost one missed
+                    loop {
+                        if let DataEvent::Data(Data::InstrumentClose(close)) =
+                            events.recv().await.unwrap()
+                        {
+                            assert_eq!(close.instrument_id, id);
+                            assert_eq!(close.close_price.as_decimal(), "0.67".parse().unwrap());
+                            break;
+                        }
+                    }
+                    client.disconnect().await.unwrap();
                 } else {
                     client.disconnect().await.unwrap();
+                    assert_eq!(peer.requests.load(Ordering::SeqCst), baseline + 4);
+                    assert!(events.try_recv().is_err());
                 }
 
                 assert!(client.session_tasks.all_finished());
-                assert_eq!(peer.requests.load(Ordering::SeqCst), baseline + 4);
-                assert!(events.try_recv().is_err());
             } else if matches!(outcome, SettlementRun::LateFinal) {
                 market["status"] = "finalized".into();
                 market["updated_time"] = "2026-10-17T03:45:02.123456Z".into();

@@ -2129,6 +2129,7 @@ async fn a_dropped_connection_is_restored_with_its_markets() {
             .send(("close".into(), serde_json::json!({})))
             .unwrap();
         while peer.command().await["cmd"] != "closed" {}
+        peer.request_paths.lock().unwrap().clear();
         let mut commands = vec![peer.command().await, peer.command().await];
         commands.sort_by_key(|command| command["params"]["channels"][0].to_string());
         assert_eq!(
@@ -2137,6 +2138,18 @@ async fn a_dropped_connection_is_restored_with_its_markets() {
         );
         nautilus_common::testing::wait_until_async(
             || async { client.is_connected() },
+            Duration::from_secs(5),
+        )
+        .await;
+
+        // The admitted market is read again, so a settlement it missed is found
+        nautilus_common::testing::wait_until_async(
+            || async {
+                let paths = peer.request_paths.lock().unwrap();
+                paths
+                    .iter()
+                    .any(|path| path.contains(second.symbol.as_str()))
+            },
             Duration::from_secs(5),
         )
         .await;
