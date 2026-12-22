@@ -84,6 +84,11 @@ const SETTLEMENT_RECHECK_DELAYS_MS: [u64; 4] = [250, 500, 1_000, 2_000];
 /// Per-market demand controls delivery; the wire subscription ends when its last reference is released.
 /// Reset clears demand; disposal permanently closes admission. Ticker quotes require both prices
 /// and positive sizes in the same message. Incomplete and empty sides are not carried forward.
+///
+/// An instrument subscription for a market outside the selection admits it to the running session:
+/// its definition is read in the background and published, and from then on it streams and settles
+/// like a selected market. Its quotes and trades use their own wire subscriptions until the next
+/// connection, which selects it. Books are limited to the markets the client was created with.
 #[derive(Debug)]
 pub struct KalshiDataClient {
     clock: &'static AtomicTime,
@@ -102,6 +107,61 @@ pub struct KalshiDataClient {
     demand: Arc<Mutex<HashMap<InstrumentId, Demand>>>,
     lifecycle: Arc<LifecycleTracker>,
     books: BookSyncTracker,
+    admissions: Arc<Admissions>,
+}
+
+/// Markets admitted since the last connection.
+#[derive(Debug, Default)]
+struct Admissions {
+    state: Mutex<AdmissionState>,
+}
+
+#[derive(Debug, Default)]
+struct AdmissionState {
+    ids: Vec<InstrumentId>,
+    pending: Vec<InstrumentId>,
+}
+
+#[allow(
+    clippy::missing_panics_doc,
+    reason = "admission mutex poisoning is not expected"
+)]
+impl Admissions {
+    fn lock(&self) -> std::sync::MutexGuard<'_, AdmissionState> {
+        self.state.lock().expect("admission lock is not poisoned")
+    }
+
+    fn admit(&self, id: InstrumentId) {
+        let mut state = self.lock();
+        if !state.ids.contains(&id) {
+            state.ids.push(id);
+            state.pending.push(id);
+        }
+    }
+
+    fn contains(&self, id: InstrumentId) -> bool {
+        self.lock().ids.contains(&id)
+    }
+
+    fn find(&self, ticker: &str) -> Option<InstrumentId> {
+        self.lock()
+            .ids
+            .iter()
+            .find(|id| id.symbol.as_str() == ticker)
+            .copied()
+    }
+
+    fn remove(&self, id: InstrumentId) {
+        self.lock().ids.retain(|admitted| *admitted != id);
+    }
+
+    fn take_pending(&self) -> Vec<InstrumentId> {
+        std::mem::take(&mut self.lock().pending)
+    }
+
+    fn drain(&self) -> Vec<InstrumentId> {
+        std::mem::take(&mut *self.lock()).ids
+    }
 }
 
 #[allow(
@@ -163,6 +223,7 @@ impl KalshiDataClient {
             demand: Arc::default(),
             lifecycle: Arc::default(),
             books,
+            admissions: Arc::default(),
         })
     }
 
@@ -193,6 +254,10 @@ impl KalshiDataClient {
         Ok(())
     }
 
+    fn is_selected(&self, id: InstrumentId) -> bool {
+        self.instruments.contains(&id) || self.admissions.contains(id)
+    }
+
     fn subscribe_lifecycle(
         &self,
         id: InstrumentId,
@@ -202,7 +267,7 @@ impl KalshiDataClient {
         anyhow::ensure!(!self.disposed, "Kalshi data client is disposed");
         anyhow::ensure!(!self.sender.is_closed(), "data event receiver closed");
         anyhow::ensure!(
-            self.instruments.contains(&id),
+            self.is_selected(id),
             "instrument is not a selected bootstrap market"
         );
         self.lifecycle.subscribe(
@@ -218,12 +283,13 @@ impl KalshiDataClient {
     fn subscribe_market(&self, id: InstrumentId, quotes: bool) -> anyhow::Result<()> {
         anyhow::ensure!(!self.disposed, "Kalshi data client is disposed");
         anyhow::ensure!(
-            self.instruments.contains(&id),
+            self.is_selected(id),
             "instrument is not a selected bootstrap market"
         );
         anyhow::ensure!(!self.sender.is_closed(), "data event receiver closed");
+        let admitted = self.admissions.contains(id);
         let mut demand = self.demand.lock().expect("demand lock is not poisoned");
-        let first = demand.values().all(|entry| entry.count(quotes) == 0);
+        let first = !self.has_demand(&demand, id, admitted, quotes);
         let entry = demand.entry(id).or_default();
         let count = entry.count_mut(quotes);
         let next = count
@@ -231,7 +297,7 @@ impl KalshiDataClient {
             .context("subscription reference count overflow")?;
 
         if first && let Some(ws_client) = &self.ws_client {
-            let subscription = subscription(&self.instruments, quotes)?;
+            let subscription = self.wire_subscription(id, admitted, quotes)?;
             if let Err(e) = ws_client.subscribe(subscription.clone()) {
                 if let Err(e) = ws_client.unsubscribe(&subscription) {
                     log::warn!("Kalshi subscription rollback notification failed: {e}");
@@ -243,6 +309,37 @@ impl KalshiDataClient {
 
         *count = next;
         Ok(())
+    }
+
+    /// Whether anything still needs the wire subscription that carries this market.
+    fn has_demand(
+        &self,
+        demand: &HashMap<InstrumentId, Demand>,
+        id: InstrumentId,
+        admitted: bool,
+        quotes: bool,
+    ) -> bool {
+        if admitted {
+            demand.get(&id).is_some_and(|entry| entry.count(quotes) > 0)
+        } else {
+            self.instruments
+                .iter()
+                .filter_map(|id| demand.get(id))
+                .any(|entry| entry.count(quotes) > 0)
+        }
+    }
+
+    fn wire_subscription(
+        &self,
+        id: InstrumentId,
+        admitted: bool,
+        quotes: bool,
+    ) -> anyhow::Result<KalshiSubscription> {
+        if admitted {
+            subscription(&[id], quotes)
+        } else {
+            subscription(&self.instruments, quotes)
+        }
     }
 
     fn unsubscribe_market(&self, id: InstrumentId, quotes: bool) -> anyhow::Result<()> {
@@ -258,9 +355,10 @@ impl KalshiDataClient {
         }
 
         *count -= 1;
-        let last = demand.values().all(|entry| entry.count(quotes) == 0);
+        let admitted = self.admissions.contains(id);
+        let last = !self.has_demand(&demand, id, admitted, quotes);
         if last && let Some(ws_client) = &self.ws_client {
-            let subscription = subscription(&self.instruments, quotes)?;
+            let subscription = self.wire_subscription(id, admitted, quotes)?;
             ws_client.unsubscribe(&subscription)?;
         }
 
@@ -397,6 +495,7 @@ impl DataClient for KalshiDataClient {
             .lock()
             .expect("context lock is not poisoned")
             .clear();
+        self.instruments.extend(self.admissions.drain());
         refresh(
             &self.provider,
             &self.instruments,
@@ -429,6 +528,7 @@ impl DataClient for KalshiDataClient {
             demand: Arc::clone(&self.demand),
             lifecycle: Arc::clone(&self.lifecycle),
             books: self.books.clone(),
+            admissions: Arc::clone(&self.admissions),
             tasks: self.session_tasks.spawner()?,
             sender: self.sender.clone(),
             connected: Arc::clone(&self.connected),
@@ -487,6 +587,23 @@ impl DataClient for KalshiDataClient {
         self.stop()?;
         self.finish_shutdown().await?;
         log::info!("Disconnected {}", self.client_id);
+        Ok(())
+    }
+
+    fn subscribe_instrument(&mut self, command: SubscribeInstrument) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.disposed, "Kalshi data client is disposed");
+        anyhow::ensure!(!self.sender.is_closed(), "data event receiver closed");
+        execute_instrument_subscriptions(&command.instrument_ids, |id| {
+            parse_ticker(id)?;
+            if !self.instruments.contains(&id) {
+                self.admissions.admit(id);
+            }
+            Ok(())
+        })
+    }
+
+    /// Lets the engine subscribe the instrument again; an admitted market stays with its session.
+    fn unsubscribe_instrument(&mut self, _command: &UnsubscribeInstrument) -> anyhow::Result<()> {
         Ok(())
     }
 
@@ -732,7 +849,7 @@ impl DataClient for KalshiDataClient {
         let provider = Arc::clone(&self.provider);
         let publish = request.start.is_none()
             && request.end.is_none()
-            && self.instruments.contains(&instrument_id);
+            && self.is_selected(instrument_id);
         let context = Arc::clone(&self.context);
         let sender = self.sender.clone();
         let lifecycle = Arc::clone(&self.lifecycle);
@@ -862,11 +979,11 @@ impl DataClient for KalshiDataClient {
     }
 
     unsupported! {
-        subscribe(SubscribeCustomData), subscribe_instruments(SubscribeInstruments), subscribe_instrument(SubscribeInstrument),
+        subscribe(SubscribeCustomData), subscribe_instruments(SubscribeInstruments),
         subscribe_book_depth(SubscribeBookDepth),
         subscribe_mark_prices(SubscribeMarkPrices), subscribe_index_prices(SubscribeIndexPrices), subscribe_funding_rates(SubscribeFundingRates),
         subscribe_bars(SubscribeBars), subscribe_option_greeks(SubscribeOptionGreeks),
-        unsubscribe(&UnsubscribeCustomData), unsubscribe_instruments(&UnsubscribeInstruments), unsubscribe_instrument(&UnsubscribeInstrument),
+        unsubscribe(&UnsubscribeCustomData), unsubscribe_instruments(&UnsubscribeInstruments),
         unsubscribe_book_depth(&UnsubscribeBookDepth),
         unsubscribe_mark_prices(&UnsubscribeMarkPrices), unsubscribe_index_prices(&UnsubscribeIndexPrices), unsubscribe_funding_rates(&UnsubscribeFundingRates),
         unsubscribe_bars(&UnsubscribeBars), unsubscribe_option_greeks(&UnsubscribeOptionGreeks),
@@ -900,6 +1017,7 @@ struct Session {
     demand: Arc<Mutex<HashMap<InstrumentId, Demand>>>,
     lifecycle: Arc<LifecycleTracker>,
     books: BookSyncTracker,
+    admissions: Arc<Admissions>,
     tasks: TaskSpawner,
     sender: EventSender<DataEvent>,
     connected: Arc<AtomicBool>,
@@ -980,6 +1098,11 @@ impl Session {
                 _ = health_tick.tick() => {
                     anyhow::ensure!(!self.sender.is_closed(), "data event receiver closed");
                     self.books.monitor(&self.ws_client, &self.tasks);
+                    if startup.is_none() {
+                        for id in self.admissions.take_pending() {
+                            scheduler.admit(id);
+                        }
+                    }
                     self.lifecycle.tick(
                         &self.context,
                         &self.sender,
@@ -1052,7 +1175,11 @@ impl Session {
                 message: KalshiWsMessage::MarketLifecycleV2(data),
                 ..
             } => {
-                let Some(id) = self.selected_instrument(&data) else {
+                // An admitted market's first read, not yet scheduled, covers earlier notifications
+                let Some(id) = self
+                    .selected_instrument(&data)
+                    .filter(|id| scheduler.markets.contains_key(id))
+                else {
                     return Ok(());
                 };
 
@@ -1083,10 +1210,15 @@ impl Session {
     }
 
     fn selected_instrument(&self, data: &KalshiDataMessage) -> Option<InstrumentId> {
+        self.find_instrument(data.msg["market_ticker"].as_str()?)
+    }
+
+    fn find_instrument(&self, ticker: &str) -> Option<InstrumentId> {
         self.instruments
             .iter()
-            .find(|id| Some(id.symbol.as_str()) == data.msg["market_ticker"].as_str())
+            .find(|id| id.symbol.as_str() == ticker)
             .copied()
+            .or_else(|| self.admissions.find(ticker))
     }
 
     fn complete_refresh(
@@ -1134,8 +1266,23 @@ impl Session {
                 );
                 Ok(finished)
             }
+            // A market that cannot be admitted must not stop the others
+            Err(e) if self.is_awaiting_admission(id) => {
+                log::warn!("Kalshi market {id} not admitted: {e}");
+                self.admissions.remove(id);
+                Ok(scheduler.forget(id))
+            }
             Err(e) => Err(e),
         }
+    }
+
+    fn is_awaiting_admission(&self, id: InstrumentId) -> bool {
+        self.admissions.contains(id)
+            && !self
+                .context
+                .lock()
+                .expect("context lock is not poisoned")
+                .contains_key(&id)
     }
 
     fn observe_lifecycle(&self, id: InstrumentId, data: &KalshiDataMessage) -> anyhow::Result<()> {
@@ -1201,12 +1348,7 @@ impl Session {
             return Ok(());
         };
 
-        let Some(id) = self
-            .instruments
-            .iter()
-            .find(|id| id.symbol.as_str() == ticker)
-            .copied()
-        else {
+        let Some(id) = self.find_instrument(ticker) else {
             return Ok(());
         };
 
@@ -1393,6 +1535,30 @@ impl RefreshScheduler {
             recovery_epoch: 0,
             scan_epoch: 0,
         }
+    }
+
+    /// Schedules a new market's first read, deferring its notifications until that completes.
+    fn admit(&mut self, id: InstrumentId) {
+        if self.markets.contains_key(&id) {
+            return;
+        }
+
+        self.epoch += 1;
+        self.instruments.push(id);
+        self.markets.insert(
+            id,
+            MarketRefresh {
+                verification_epoch: self.epoch,
+                ..Default::default()
+            },
+        );
+        self.launch(id, time::Instant::now());
+    }
+
+    fn forget(&mut self, id: InstrumentId) -> bool {
+        self.instruments.retain(|market| *market != id);
+        self.markets.remove(&id);
+        self.finish_scan_read(id, None)
     }
 
     fn scan_in_progress(&self) -> bool {
@@ -2164,6 +2330,7 @@ mod tests {
             provider,
             lifecycle: Arc::default(),
             books: BookSyncTracker::new(&[id], Duration::from_secs(10)),
+            admissions: Arc::default(),
             tasks: tasks.spawner().unwrap(),
             instruments: vec![id],
             context: Arc::new(Mutex::new(HashMap::from([(id, instrument)]))),
@@ -2337,6 +2504,7 @@ mod tests {
             provider,
             lifecycle: Arc::default(),
             books: BookSyncTracker::new(&[id], Duration::from_secs(10)),
+            admissions: Arc::default(),
             tasks: tasks.spawner().unwrap(),
             instruments: vec![id],
             context: Arc::new(Mutex::new(HashMap::from([(id, instrument)]))),
@@ -2714,6 +2882,7 @@ mod tests {
             provider,
             lifecycle: Arc::default(),
             books: BookSyncTracker::new(&[first, second], Duration::from_secs(10)),
+            admissions: Arc::default(),
             tasks: tasks.spawner().unwrap(),
             instruments: vec![first, second],
             context: Arc::new(Mutex::new(HashMap::from([
@@ -2909,6 +3078,7 @@ mod tests {
             provider,
             lifecycle: Arc::default(),
             books: BookSyncTracker::new(&[id], Duration::from_secs(10)),
+            admissions: Arc::default(),
             tasks: tasks.spawner().unwrap(),
             instruments: vec![id],
             context: Arc::new(Mutex::new(HashMap::from([(id, instrument)]))),
@@ -3016,6 +3186,7 @@ mod tests {
             provider,
             lifecycle: Arc::default(),
             books: BookSyncTracker::new(&[id], Duration::from_secs(10)),
+            admissions: Arc::default(),
             tasks: tasks.spawner().unwrap(),
             instruments: vec![id],
             context: Arc::new(Mutex::new(HashMap::new())),
@@ -3175,6 +3346,7 @@ mod tests {
             provider,
             lifecycle: Arc::default(),
             books: BookSyncTracker::new(&[id], Duration::from_secs(10)),
+            admissions: Arc::default(),
             tasks: tasks.spawner().unwrap(),
             instruments: vec![id],
             context: Arc::new(Mutex::new(HashMap::from([(id, instrument)]))),
@@ -3341,6 +3513,7 @@ mod tests {
             provider,
             lifecycle: Arc::default(),
             books: BookSyncTracker::new(&[id], Duration::from_secs(10)),
+            admissions: Arc::default(),
             tasks: tasks.spawner().unwrap(),
             instruments: vec![id],
             context: Arc::new(Mutex::new(HashMap::from([(id, instrument)]))),
@@ -3619,6 +3792,7 @@ mod tests {
             provider,
             lifecycle: Arc::default(),
             books: BookSyncTracker::new(&[first, second], Duration::from_secs(10)),
+            admissions: Arc::default(),
             tasks: tasks.spawner().unwrap(),
             instruments: vec![first, second],
             context: Arc::new(Mutex::new(HashMap::from([
@@ -3758,6 +3932,7 @@ mod tests {
             provider,
             lifecycle: Arc::default(),
             books: BookSyncTracker::new(&[first, second], Duration::from_secs(10)),
+            admissions: Arc::default(),
             tasks: tasks.spawner().unwrap(),
             instruments: vec![first, second],
             context: Arc::new(Mutex::new(HashMap::from([

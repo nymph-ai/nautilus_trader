@@ -28,7 +28,7 @@ use nautilus_common::{
         DataEvent,
         data::{
             DataResponse, RequestBookSnapshot, RequestInstrument, RequestInstruments,
-            SubscribeBookDeltas, SubscribeInstrumentClose, SubscribeInstrumentStatus,
+            SubscribeBookDeltas, SubscribeInstrument, SubscribeInstrumentClose, SubscribeInstrumentStatus,
             SubscribeMarkPrices, SubscribeQuotes, SubscribeTrades, SubscriptionError,
             UnsubscribeBookDeltas, UnsubscribeInstrumentClose, UnsubscribeInstrumentStatus,
             UnsubscribeQuotes, UnsubscribeTrades,
@@ -1680,6 +1680,146 @@ async fn reconnect_fails_explicitly_when_fresh_metadata_is_unavailable() {
             events.try_recv().is_err(),
             "failed recovery must not retain metadata for immediate status publication"
         );
+        client.disconnect().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+fn admission(id: InstrumentId) -> SubscribeInstrument {
+    SubscribeInstrument::new(
+        id,
+        Some(*KALSHI_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::from(4),
+        None,
+        None,
+    )
+}
+
+#[tokio::test]
+async fn instrument_subscription_admits_a_market_to_the_running_session() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let mut peer = Peer::new().await;
+        let (first, second) = (ids()[0], ids()[1]);
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut client = KalshiDataClient::new(
+            *KALSHI_CLIENT_ID,
+            peer.config.clone(),
+            vec![first],
+            sender.into(),
+        )
+        .unwrap();
+        client.subscribe_quotes(quotes(first)).unwrap();
+        client.connect().await.unwrap();
+        assert_eq!(definition(&mut events).await.id, first);
+        assert_eq!(
+            peer.command().await["params"]["channels"][0],
+            "market_lifecycle_v2"
+        );
+        assert_eq!(
+            peer.command().await["params"]["market_tickers"],
+            serde_json::json!([first.symbol.as_str()])
+        );
+
+        // Not selected, so it cannot stream until admitted
+        assert!(client.subscribe_quotes(quotes(second)).is_err());
+        client.subscribe_instrument(admission(second)).unwrap();
+        client.subscribe_instrument(admission(second)).unwrap();
+        assert_eq!(definition(&mut events).await.id, second);
+
+        // Its streams are its own: the first market's subscription is left alone
+        client.subscribe_quotes(quotes(second)).unwrap();
+        client.subscribe_trades(trades(second)).unwrap();
+        for channel in ["ticker", "trade"] {
+            let command = peer.command().await;
+            assert_eq!(command["cmd"], "subscribe");
+            assert_eq!(command["params"]["channels"][0], channel);
+            assert_eq!(
+                command["params"]["market_tickers"],
+                serde_json::json!([second.symbol.as_str()])
+            );
+        }
+
+        for id in [second, first] {
+            peer.emit("ticker", id, false);
+            match events.recv().await.unwrap() {
+                DataEvent::Data(Data::Quote(tick)) => assert_eq!(tick.instrument_id, id),
+                event => panic!("unexpected event: {event:?}"),
+            }
+        }
+        peer.emit("trade", second, false);
+        match events.recv().await.unwrap() {
+            DataEvent::Data(Data::Trade(tick)) => assert_eq!(tick.instrument_id, second),
+            event => panic!("unexpected event: {event:?}"),
+        }
+
+        client
+            .unsubscribe_quotes(&UnsubscribeQuotes::new(
+                second,
+                Some(*KALSHI_CLIENT_ID),
+                None,
+                UUID4::new(),
+                UnixNanos::from(5),
+                None,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(peer.command().await["cmd"], "unsubscribe");
+        peer.emit("ticker", first, false);
+        match events.recv().await.unwrap() {
+            DataEvent::Data(Data::Quote(tick)) => assert_eq!(tick.instrument_id, first),
+            event => panic!("unexpected event: {event:?}"),
+        }
+
+        // The next connection selects it like any other market
+        client.disconnect().await.unwrap();
+        while events.try_recv().is_ok() {}
+        client.connect().await.unwrap();
+        assert_eq!(definition(&mut events).await.id, first);
+        assert_eq!(definition(&mut events).await.id, second);
+        client.disconnect().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_market_that_cannot_be_admitted_leaves_the_session_running() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let peer = Peer::new().await;
+        let (first, second) = (ids()[0], ids()[1]);
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut client = KalshiDataClient::new(
+            *KALSHI_CLIENT_ID,
+            peer.config.clone(),
+            vec![first],
+            sender.into(),
+        )
+        .unwrap();
+        client.subscribe_quotes(quotes(first)).unwrap();
+        client.connect().await.unwrap();
+        assert_eq!(definition(&mut events).await.id, first);
+
+        peer.fail_status.store(401, Ordering::SeqCst);
+        peer.fail_requests.store(1, Ordering::SeqCst);
+        client.subscribe_instrument(admission(second)).unwrap();
+        while peer.fail_requests.load(Ordering::SeqCst) > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Refused once its read failed, and free to be admitted again
+        while client.subscribe_trades(trades(second)).is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(client.is_connected());
+        peer.emit("ticker", first, false);
+        match events.recv().await.unwrap() {
+            DataEvent::Data(Data::Quote(tick)) => assert_eq!(tick.instrument_id, first),
+            event => panic!("unexpected event: {event:?}"),
+        }
+        client.subscribe_instrument(admission(second)).unwrap();
+        assert_eq!(definition(&mut events).await.id, second);
         client.disconnect().await.unwrap();
     })
     .await
