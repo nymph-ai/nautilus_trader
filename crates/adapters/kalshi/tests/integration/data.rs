@@ -28,10 +28,10 @@ use nautilus_common::{
         DataEvent,
         data::{
             DataResponse, RequestBookSnapshot, RequestInstrument, RequestInstruments,
-            SubscribeBookDeltas, SubscribeInstrument, SubscribeInstrumentClose, SubscribeInstrumentStatus,
-            SubscribeMarkPrices, SubscribeQuotes, SubscribeTrades, SubscriptionError,
-            UnsubscribeBookDeltas, UnsubscribeInstrumentClose, UnsubscribeInstrumentStatus,
-            UnsubscribeQuotes, UnsubscribeTrades,
+            SubscribeBookDeltas, SubscribeInstrument, SubscribeInstrumentClose,
+            SubscribeInstrumentStatus, SubscribeMarkPrices, SubscribeQuotes, SubscribeTrades,
+            SubscriptionError, UnsubscribeBookDeltas, UnsubscribeInstrumentClose,
+            UnsubscribeInstrumentStatus, UnsubscribeQuotes, UnsubscribeTrades,
         },
     },
 };
@@ -1729,18 +1729,24 @@ async fn instrument_subscription_admits_a_market_to_the_running_session() {
         client.subscribe_instrument(admission(second)).unwrap();
         assert_eq!(definition(&mut events).await.id, second);
 
-        // Its streams are its own: the first market's subscription is left alone
+        // The open quote channel is widened; the first trade market opens its channel
         client.subscribe_quotes(quotes(second)).unwrap();
         client.subscribe_trades(trades(second)).unwrap();
-        for channel in ["ticker", "trade"] {
-            let command = peer.command().await;
-            assert_eq!(command["cmd"], "subscribe");
-            assert_eq!(command["params"]["channels"][0], channel);
+        let mut commands = vec![peer.command().await, peer.command().await];
+        commands.sort_by_key(|command| command["cmd"].as_str().unwrap().to_owned());
+        assert_eq!(commands[0]["cmd"], "subscribe");
+        assert_eq!(commands[0]["params"]["channels"][0], "trade");
+        assert_eq!(commands[1]["cmd"], "update_subscription");
+        assert_eq!(commands[1]["params"]["action"], "add_markets");
+        for command in &commands {
             assert_eq!(
                 command["params"]["market_tickers"],
                 serde_json::json!([second.symbol.as_str()])
             );
         }
+
+        client.subscribe_trades(trades(first)).unwrap();
+        assert_eq!(peer.command().await["params"]["action"], "add_markets");
 
         for id in [second, first] {
             peer.emit("ticker", id, false);
@@ -1766,7 +1772,16 @@ async fn instrument_subscription_admits_a_market_to_the_running_session() {
                 None,
             ))
             .unwrap();
-        assert_eq!(peer.command().await["cmd"], "unsubscribe");
+        let command = peer.command().await;
+        assert_eq!(command["params"]["action"], "delete_markets");
+        assert_eq!(
+            command["params"]["market_tickers"],
+            serde_json::json!([second.symbol.as_str()])
+        );
+
+        // Every command was answered as sent: none is left to expire and end the connection
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        assert!(client.is_connected());
         peer.emit("ticker", first, false);
         match events.recv().await.unwrap() {
             DataEvent::Data(Data::Quote(tick)) => assert_eq!(tick.instrument_id, first),

@@ -233,6 +233,7 @@ impl Peer {
                 let mut subscriptions = HashMap::new();
                 let mut next_sid = 1_u64;
                 let mut sequences = HashMap::<u64, u64>::new();
+                let mut filters = HashMap::<u64, (String, Vec<String>)>::new();
 
                 loop {
                     tokio::select! {
@@ -242,6 +243,7 @@ impl Peer {
                             subscriptions.clear();
                             next_sid = 1;
                             sequences.clear();
+                            filters.clear();
                         },
                         frame = ws_client.next() => {
                             let Some(Ok(Message::Text(frame))) = frame else {
@@ -257,16 +259,43 @@ impl Peer {
                                 "subscribe" => {
                                     let channel = command["params"]["channels"][0].as_str().unwrap();
                                     let ticker = command["params"]["market_tickers"][0].as_str().unwrap_or("");
-                                    let sid = next_sid;
-                                    next_sid += 1;
-                                    subscriptions.insert(format!("{channel}:{ticker}"), sid);
-                                    serde_json::json!({"type":"subscribed", "id":command["id"], "msg":{"channel":channel,"sid":sid}})
+                                    let tickers = tickers(&command);
+                                    let open = filters.iter_mut().find(|(_, (open, _))| open == channel);
+                                    if let Some((sid, (_, markets))) = open {
+                                        // Kalshi keeps one ticker or trade subscription and widens it
+                                        markets.extend(tickers);
+                                        markets.sort();
+                                        markets.dedup();
+                                        serde_json::json!({"type":"ok","id":command["id"],"sid":sid,"msg":{"market_tickers":markets}})
+                                    } else {
+                                        let sid = next_sid;
+                                        next_sid += 1;
+                                        subscriptions.insert(format!("{channel}:{ticker}"), sid);
+                                        if matches!(channel, "ticker" | "trade") {
+                                            filters.insert(sid, (channel.to_owned(), tickers));
+                                        }
+                                        serde_json::json!({"type":"subscribed", "id":command["id"], "msg":{"channel":channel,"sid":sid}})
+                                    }
                                 }
                                 "unsubscribe" => {
                                     let sid = command["params"]["sids"][0].as_u64().unwrap();
+                                    filters.remove(&sid);
                                     let seq = sequences.entry(sid).or_default();
                                     *seq += 1;
                                     serde_json::json!({"type":"unsubscribed","id":command["id"],"sid":sid,"seq":seq})
+                                }
+                                "update_subscription" if command["params"]["action"] != "get_snapshot" => {
+                                    let sid = command["params"]["sid"].as_u64().unwrap();
+                                    let (_, markets) = filters.get_mut(&sid).unwrap();
+                                    let tickers = tickers(&command);
+                                    if command["params"]["action"] == "add_markets" {
+                                        markets.extend(tickers);
+                                    } else {
+                                        markets.retain(|market| !tickers.contains(market));
+                                    }
+                                    markets.sort();
+                                    markets.dedup();
+                                    serde_json::json!({"type":"ok","id":command["id"],"sid":sid,"msg":{"market_tickers":markets}})
                                 }
                                 "update_subscription" => {
                                     let sid = command["params"]["sid"].as_u64().unwrap();
@@ -448,4 +477,13 @@ impl Drop for Peer {
             task.abort();
         }
     }
+}
+
+fn tickers(command: &Value) -> Vec<String> {
+    command["params"]["market_tickers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|ticker| ticker.as_str().unwrap().to_owned())
+        .collect()
 }

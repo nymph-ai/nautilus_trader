@@ -66,7 +66,10 @@ use crate::{
     providers::{KalshiInstrumentProvider, request_bounds},
     websocket::{
         client::{KalshiWebSocketClient, KalshiWsEvent},
-        messages::{KalshiChannel, KalshiDataMessage, KalshiSubscription, KalshiWsMessage},
+        messages::{
+            KalshiChannel, KalshiDataMessage, KalshiSubscription, KalshiUpdateAction,
+            KalshiWsMessage,
+        },
     },
 };
 
@@ -108,6 +111,22 @@ pub struct KalshiDataClient {
     lifecycle: Arc<LifecycleTracker>,
     books: BookSyncTracker,
     admissions: Arc<Admissions>,
+    wires: Mutex<HashMap<bool, Wire>>, // by quotes, else trades
+}
+
+/// One channel's subscription on the current connection: as first sent, which names it to the
+/// WebSocket client, and the markets it carries now.
+#[derive(Debug)]
+struct Wire {
+    original: KalshiSubscription,
+    markets: Vec<String>,
+}
+
+impl Wire {
+    fn new(original: KalshiSubscription) -> Self {
+        let markets = original.market_tickers.clone();
+        Self { original, markets }
+    }
 }
 
 /// Markets admitted since the last connection.
@@ -224,6 +243,7 @@ impl KalshiDataClient {
             lifecycle: Arc::default(),
             books,
             admissions: Arc::default(),
+            wires: Mutex::default(),
         })
     }
 
@@ -287,9 +307,8 @@ impl KalshiDataClient {
             "instrument is not a selected bootstrap market"
         );
         anyhow::ensure!(!self.sender.is_closed(), "data event receiver closed");
-        let admitted = self.admissions.contains(id);
         let mut demand = self.demand.lock().expect("demand lock is not poisoned");
-        let first = !self.has_demand(&demand, id, admitted, quotes);
+        let first = !self.has_demand(&demand, id, quotes);
         let entry = demand.entry(id).or_default();
         let count = entry.count_mut(quotes);
         let next = count
@@ -297,49 +316,92 @@ impl KalshiDataClient {
             .context("subscription reference count overflow")?;
 
         if first && let Some(ws_client) = &self.ws_client {
-            let subscription = self.wire_subscription(id, admitted, quotes)?;
-            if let Err(e) = ws_client.subscribe(subscription.clone()) {
-                if let Err(e) = ws_client.unsubscribe(&subscription) {
-                    log::warn!("Kalshi subscription rollback notification failed: {e}");
-                }
-
-                return Err(e);
-            }
+            self.add_wire_markets(ws_client, self.wire_markets(&id), quotes)?;
         }
 
         *count = next;
         Ok(())
     }
 
-    /// Whether anything still needs the wire subscription that carries this market.
+    /// The markets that stream together: every bootstrap market, or one admitted since.
+    fn wire_markets<'a>(&'a self, id: &'a InstrumentId) -> &'a [InstrumentId] {
+        if self.instruments.contains(id) {
+            &self.instruments
+        } else {
+            std::slice::from_ref(id)
+        }
+    }
+
+    /// Whether anything still needs the wire markets that carry this one.
     fn has_demand(
         &self,
         demand: &HashMap<InstrumentId, Demand>,
         id: InstrumentId,
-        admitted: bool,
         quotes: bool,
     ) -> bool {
-        if admitted {
-            demand.get(&id).is_some_and(|entry| entry.count(quotes) > 0)
-        } else {
-            self.instruments
-                .iter()
-                .filter_map(|id| demand.get(id))
-                .any(|entry| entry.count(quotes) > 0)
-        }
+        self.wire_markets(&id)
+            .iter()
+            .filter_map(|id| demand.get(id))
+            .any(|entry| entry.count(quotes) > 0)
     }
 
-    fn wire_subscription(
+    /// Streams more markets on a channel. Kalshi keeps one subscription per channel and answers a
+    /// second subscribe with an update of the first, so only the first market subscribes.
+    fn add_wire_markets(
         &self,
-        id: InstrumentId,
-        admitted: bool,
+        ws_client: &KalshiWebSocketClient,
+        ids: &[InstrumentId],
         quotes: bool,
-    ) -> anyhow::Result<KalshiSubscription> {
-        if admitted {
-            subscription(&[id], quotes)
-        } else {
-            subscription(&self.instruments, quotes)
+    ) -> anyhow::Result<()> {
+        let added = subscription(ids, quotes)?;
+        let mut wires = self.wires.lock().expect("wire lock is not poisoned");
+        if let Some(wire) = wires.get_mut(&quotes) {
+            ws_client.update_subscription(
+                &wire.original,
+                KalshiUpdateAction::AddMarkets,
+                added.market_tickers.clone(),
+            )?;
+            wire.markets.extend(added.market_tickers);
+            return Ok(());
         }
+
+        if let Err(e) = ws_client.subscribe(added.clone()) {
+            if let Err(e) = ws_client.unsubscribe(&added) {
+                log::warn!("Kalshi subscription rollback notification failed: {e}");
+            }
+
+            return Err(e);
+        }
+
+        wires.insert(quotes, Wire::new(added));
+        Ok(())
+    }
+
+    fn remove_wire_markets(
+        &self,
+        ws_client: &KalshiWebSocketClient,
+        ids: &[InstrumentId],
+        quotes: bool,
+    ) -> anyhow::Result<()> {
+        let removed = subscription(ids, quotes)?.market_tickers;
+        let mut wires = self.wires.lock().expect("wire lock is not poisoned");
+        let Some(wire) = wires.get_mut(&quotes) else {
+            return Ok(());
+        };
+
+        if wire.markets.iter().all(|market| removed.contains(market)) {
+            ws_client.unsubscribe(&wire.original)?;
+            wires.remove(&quotes);
+        } else {
+            ws_client.update_subscription(
+                &wire.original,
+                KalshiUpdateAction::DeleteMarkets,
+                removed.clone(),
+            )?;
+            wire.markets.retain(|market| !removed.contains(market));
+        }
+
+        Ok(())
     }
 
     fn unsubscribe_market(&self, id: InstrumentId, quotes: bool) -> anyhow::Result<()> {
@@ -355,11 +417,9 @@ impl KalshiDataClient {
         }
 
         *count -= 1;
-        let admitted = self.admissions.contains(id);
-        let last = !self.has_demand(&demand, id, admitted, quotes);
+        let last = !self.has_demand(&demand, id, quotes);
         if last && let Some(ws_client) = &self.ws_client {
-            let subscription = self.wire_subscription(id, admitted, quotes)?;
-            ws_client.unsubscribe(&subscription)?;
+            self.remove_wire_markets(ws_client, self.wire_markets(&id), quotes)?;
         }
 
         Ok(())
@@ -514,9 +574,13 @@ impl DataClient for KalshiDataClient {
         self.books.replay(&ws_client)?;
         {
             let demand = self.demand.lock().expect("demand lock is not poisoned");
+            self.wires
+                .lock()
+                .expect("wire lock is not poisoned")
+                .clear();
             for quotes in [true, false] {
                 if demand.values().any(|entry| entry.count(quotes) > 0) {
-                    ws_client.subscribe(subscription(&self.instruments, quotes)?)?;
+                    self.add_wire_markets(&ws_client, &self.instruments, quotes)?;
                 }
             }
         }
@@ -847,9 +911,8 @@ impl DataClient for KalshiDataClient {
         parse_ticker(instrument_id)?;
         request.client_id.get_or_insert(self.client_id);
         let provider = Arc::clone(&self.provider);
-        let publish = request.start.is_none()
-            && request.end.is_none()
-            && self.is_selected(instrument_id);
+        let publish =
+            request.start.is_none() && request.end.is_none() && self.is_selected(instrument_id);
         let context = Arc::clone(&self.context);
         let sender = self.sender.clone();
         let lifecycle = Arc::clone(&self.lifecycle);

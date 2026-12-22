@@ -339,6 +339,7 @@ impl KalshiWebSocketClient {
                 original.channel,
                 super::messages::KalshiChannel::OrderbookDelta
                     | super::messages::KalshiChannel::Ticker
+                    | super::messages::KalshiChannel::Trade
                     | super::messages::KalshiChannel::Fill
                     | super::messages::KalshiChannel::UserOrders
             ),

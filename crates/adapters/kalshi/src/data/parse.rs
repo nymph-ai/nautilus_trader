@@ -83,8 +83,9 @@ pub fn trade(
 
 /// Builds one quote tick from a ticker payload.
 ///
-/// Returns `Ok(None)` when either side lacks a price or has a zero size. A negative size is an
-/// error.
+/// Returns `Ok(None)` when a side is missing from the payload. A side with a zero size is empty: it
+/// is published at the edge of the payout interval with no size, because leaving it out would keep
+/// the last two-sided quote in the cache as if it still stood. A negative size is an error.
 ///
 /// # Errors
 ///
@@ -106,15 +107,22 @@ pub fn quote(
         return Ok(None);
     };
 
-    if bid_size.0.is_zero() || ask_size.0.is_zero() {
-        return Ok(None);
-    }
+    let side = |value: FixedPoint, depth: FixedPoint, edge: Decimal| -> anyhow::Result<_> {
+        if depth.0.is_zero() {
+            return Ok((
+                price(FixedPoint(edge), instrument.price_precision)?,
+                Quantity::zero(instrument.size_precision),
+            ));
+        }
 
-    anyhow::ensure!(bid.0 <= ask.0, "crossed ticker quote");
-    let bid_price = price(bid, instrument.price_precision)?;
-    let ask_price = price(ask, instrument.price_precision)?;
-    let bid_size = size(bid_size, instrument.size_precision)?;
-    let ask_size = size(ask_size, instrument.size_precision)?;
+        Ok((
+            price(value, instrument.price_precision)?,
+            size(depth, instrument.size_precision)?,
+        ))
+    };
+    let (bid_price, bid_size) = side(bid, bid_size, Decimal::ZERO)?;
+    let (ask_price, ask_size) = side(ask, ask_size, Decimal::ONE)?;
+    anyhow::ensure!(bid_price <= ask_price, "crossed ticker quote");
     let ts_event = timestamp(quote.ts_ms, quote.ts)?;
     let tick = QuoteTick::new_checked(
         instrument.id,
@@ -263,15 +271,22 @@ mod tests {
     }
 
     #[rstest]
-    #[case("yes_bid_size_fp")]
-    #[case("yes_ask_size_fp")]
-    fn empty_side_is_not_a_complete_quote(#[case] field: &str) {
+    #[case("yes_bid_size_fp", "0", "0.789123")]
+    #[case("yes_ask_size_fp", "0.123456", "1")]
+    fn an_empty_side_is_published_as_empty(
+        #[case] field: &str,
+        #[case] bid: &str,
+        #[case] ask: &str,
+    ) {
         let mut value = frame("ticker");
         value[field] = "0.00".into();
-        assert_eq!(
-            quote(value, &instrument(), UnixNanos::from(1)).unwrap(),
-            None
-        );
+        let tick = quote(value, &instrument(), UnixNanos::from(1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(tick.bid_price.as_decimal(), bid.parse().unwrap());
+        assert_eq!(tick.ask_price.as_decimal(), ask.parse().unwrap());
+        assert_eq!(tick.bid_size.is_zero(), field == "yes_bid_size_fp");
+        assert_eq!(tick.ask_size.is_zero(), field == "yes_ask_size_fp");
     }
 
     #[rstest]
