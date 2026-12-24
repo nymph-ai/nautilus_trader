@@ -228,6 +228,12 @@ fn canceled_order_state(
             .iter()
             .any(|event| matches!(event, OrderEventAny::Rejected(event) if event.due_post_only));
 
+    // The venue closed an order of ours that is still open here: its confirmation was lost. With the
+    // same fills on both sides nothing is left to prove, and no later evidence would close it.
+    if cached.is_open() && cached.venue_order_id().is_some() && cached.filled_qty() == filled {
+        return Some((cached.quantity(), OrderStatus::Canceled));
+    }
+
     if !cached.is_closed()
         || cached.ts_last() != ts_last && !post_only_rejection
         || cached.filled_qty() != filled
@@ -902,6 +908,48 @@ mod tests {
             "5.75".parse::<Decimal>().unwrap()
         );
         assert_eq!(report.filled_qty, Quantity::zero(2));
+    }
+
+    #[rstest]
+    #[case::nothing_filled("0.00", true)]
+    #[case::a_fill_not_seen_here("2.25", false)]
+    fn lost_cancel_confirmation_closes_an_open_order(#[case] filled: &str, #[case] closes: bool) {
+        let instrument = instrument();
+        let mut value = venue_order(&instrument);
+        value.status = VenueOrderStatus::Canceled;
+        value.fill_count_fp = FixedPoint(filled.parse().unwrap());
+        value.remaining_count_fp = FixedPoint(Decimal::ZERO);
+        let mut cached = cached_order(&instrument);
+        let account = AccountId::from("KALSHI-007");
+        cached
+            .apply(OrderEventAny::Accepted(OrderAccepted::new(
+                cached.trader_id(),
+                cached.strategy_id(),
+                instrument.id,
+                cached.client_order_id(),
+                VenueOrderId::from("order-a"),
+                account,
+                UUID4::new(),
+                timestamp(&value.created_time).unwrap(),
+                UnixNanos::from(123),
+                false,
+            )))
+            .unwrap();
+        assert!(cached.is_open());
+        let report = order(
+            &value,
+            &instrument,
+            account,
+            Some(&cached),
+            UnixNanos::from(543),
+        )
+        .unwrap();
+        assert_eq!(report.is_some(), closes);
+        if let Some(report) = report {
+            assert_eq!(report.order_status, OrderStatus::Canceled);
+            assert_eq!(report.quantity, cached.quantity());
+            assert!(report.filled_qty.is_zero());
+        }
     }
 
     #[rstest]
