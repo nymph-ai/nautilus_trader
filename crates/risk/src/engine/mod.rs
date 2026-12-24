@@ -552,6 +552,18 @@ impl RiskEngine {
             full_position_exit_venues.join(","),
         );
 
+        let mut signed_binary_venues = self
+            .config
+            .signed_binary_venues
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        signed_binary_venues.sort_unstable();
+        map.insert(
+            "signed_binary_venues".to_string(),
+            signed_binary_venues.join(","),
+        );
+
         map.insert("debug".to_string(), self.config.debug.to_string());
         map
     }
@@ -1403,6 +1415,13 @@ impl RiskEngine {
             AccountAny::Margin(_) | AccountAny::Betting(_) | AccountAny::Wallet(_) => false,
         };
 
+        let signed_binary = matches!(account, AccountAny::Cash(_))
+            && matches!(instrument, InstrumentAny::BinaryOption(_))
+            && self
+                .config
+                .signed_binary_venues
+                .contains(&instrument.id().venue);
+
         let available_long_qty_raw = self.available_position_quantity(
             instrument.id(),
             account.id(),
@@ -1413,7 +1432,7 @@ impl RiskEngine {
         );
 
         let available_short_qty_raw =
-            if matches!(account, AccountAny::Margin(_) | AccountAny::Betting(_)) {
+            if matches!(account, AccountAny::Margin(_) | AccountAny::Betting(_)) || signed_binary {
                 self.available_position_quantity(
                     instrument.id(),
                     account.id(),
@@ -1434,6 +1453,7 @@ impl RiskEngine {
             orders,
             full_position_exit,
             max_notional,
+            signed_binary,
             allow_borrowing,
             available_long_qty_raw,
             available_short_qty_raw,
@@ -2035,7 +2055,7 @@ struct Reservation {
     client_order_id: ClientOrderId,
     account_id: AccountId,
     exposure: ReservedExposure,
-    wallet: bool,
+    in_flight: bool, // the account locks an in-flight order already
 }
 
 enum ReservedExposure {
@@ -2051,7 +2071,7 @@ impl Reservation {
     // Accounts reflect open orders, and wallet accounts also in-flight orders, in their locked
     // balances. A closed order no longer uses free balance.
     fn is_released(&self, order: &OrderAny) -> bool {
-        order.is_open() || order.is_closed() || (self.wallet && order.is_inflight())
+        order.is_open() || order.is_closed() || (self.in_flight && order.is_inflight())
     }
 }
 
@@ -2113,6 +2133,7 @@ struct AccountRisk<'a> {
     orders: &'a [&'a OrderAny],
     full_position_exit: bool,
     max_notional: Option<Money>,
+    signed_binary: bool, // a SELL opens NO against cash (`signed_binary_venues`)
     allow_borrowing: bool,
     available_long_qty_raw: QuantityRaw,
     available_short_qty_raw: QuantityRaw,
@@ -2209,7 +2230,7 @@ impl AccountRisk<'_> {
                 client_order_id: order.client_order_id(),
                 account_id: self.account.id(),
                 exposure: ReservedExposure::Balance(amount),
-                wallet: matches!(self.account, AccountAny::Wallet(_)),
+                in_flight: matches!(self.account, AccountAny::Wallet(_)) || self.signed_binary,
             });
         }
     }
@@ -2812,8 +2833,10 @@ impl AccountRisk<'_> {
             return false;
         };
 
-        let is_debit =
-            order.is_buy() || matches!(self.account, AccountAny::Betting(_)) || cash_disposal;
+        let is_debit = order.is_buy()
+            || matches!(self.account, AccountAny::Betting(_))
+            || cash_disposal
+            || self.signed_binary;
 
         if !self.check_balance_funding(order, notional, impact, is_debit) {
             return false;
@@ -2947,7 +2970,7 @@ impl AccountRisk<'_> {
                     side: order.order_side(),
                     quantity,
                 },
-                wallet: false,
+                in_flight: false,
             });
         }
 
@@ -3003,6 +3026,7 @@ impl AccountRisk<'_> {
         } else {
             match order.order_side() {
                 OrderSide::Buy => -notional,
+                OrderSide::Sell if self.signed_binary => -notional,
                 OrderSide::Sell => notional,
             }
         };
@@ -3024,6 +3048,13 @@ impl AccountRisk<'_> {
                 .map(|amount| -amount)
                 .map_err(|e| e.to_string());
         }
+
+        let price = if self.signed_binary && order.is_sell() {
+            Price::from_decimal_dp(Decimal::ONE - price.as_decimal(), price.precision)
+                .map_err(|e| e.to_string())?
+        } else {
+            price
+        };
 
         self.instrument
             .try_calculate_notional_value(quantity, price, None)
@@ -3105,12 +3136,15 @@ impl AccountRisk<'_> {
         })?;
 
         let cash_disposal = matches!(self.account, AccountAny::Cash(_))
+            && !self.signed_binary
             && order.is_sell()
             && (impact.is_negative() || price.is_negative());
 
         let previous = if cash_disposal { -previous } else { previous };
-        let is_debit =
-            order.is_buy() || matches!(self.account, AccountAny::Betting(_)) || cash_disposal;
+        let is_debit = order.is_buy()
+            || matches!(self.account, AccountAny::Betting(_))
+            || cash_disposal
+            || self.signed_binary;
 
         let current = if is_debit { -impact } else { impact };
         let increase = self

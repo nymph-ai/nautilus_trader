@@ -207,6 +207,12 @@ pub struct LiveRiskEngineConfig {
     /// Validated exits skip bounds that apply only to their placeholder quantity and notional.
     #[builder(default)]
     pub full_position_exit_venues: Vec<Venue>,
+    /// Venues that open a position by selling a binary option they do not hold, against cash.
+    ///
+    /// On a cash account at these venues a SELL that opens at `p` needs `1 - p` a contract, and a BUY
+    /// that closes a short needs nothing. Elsewhere a sale credits its price, as of a held token.
+    #[builder(default)]
+    pub signed_binary_venues: Vec<Venue>,
     /// If debug mode is active (will provide extra debug logging).
     #[builder(default)]
     pub debug: bool,
@@ -239,6 +245,7 @@ impl From<LiveRiskEngineConfig> for RiskEngineConfig {
             .collect::<AHashMap<_, _>>();
 
         let full_position_exit_venues = config.full_position_exit_venues.into_iter().collect();
+        let signed_binary_venues = config.signed_binary_venues.into_iter().collect();
 
         Self {
             bypass: config.bypass,
@@ -254,6 +261,7 @@ impl From<LiveRiskEngineConfig> for RiskEngineConfig {
             .expect("validate_runtime_support must run before RiskEngineConfig conversion"),
             max_notional_per_order,
             full_position_exit_venues,
+            signed_binary_venues,
             debug: config.debug,
         }
     }
@@ -1643,6 +1651,7 @@ mean_dispatch_ns_clear = 700
                 "1000.5".to_string(),
             )]),
             full_position_exit_venues: vec![Venue::from("BINANCE")],
+            signed_binary_venues: vec![Venue::from("KALSHI")],
             debug: true,
             ..Default::default()
         };
@@ -1665,6 +1674,10 @@ mean_dispatch_ns_clear = 700
         assert_eq!(
             converted.full_position_exit_venues,
             [Venue::from("BINANCE")].into_iter().collect(),
+        );
+        assert_eq!(
+            converted.signed_binary_venues,
+            [Venue::from("KALSHI")].into_iter().collect(),
         );
         assert!(converted.debug);
     }
@@ -2264,6 +2277,7 @@ mean_dispatch_ns_clear = 700
         assert_eq!(config.max_order_modify_rate, DEFAULT_ORDER_RATE_LIMIT);
         assert!(config.max_notional_per_order.is_empty());
         assert!(config.full_position_exit_venues.is_empty());
+        assert!(config.signed_binary_venues.is_empty());
         assert!(!config.debug);
         assert_eq!(config.qsize, 100_000);
     }

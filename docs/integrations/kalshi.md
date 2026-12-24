@@ -681,9 +681,10 @@ Prerequisites:
 - A cached binary instrument and a cached order routed to the execution client.
 - A reported USD cash account with borrowing and local account calculation disabled.
 - Netting OMS and completed startup private recovery.
-- Direct client calls, or a dedicated Kalshi-only node with `LiveRiskEngineConfig.bypass=true`.
-  The ordinary risk-enabled `LiveNode` pipeline does not support submission, order-list submission,
-  or amendment with Kalshi's signed-binary cash model.
+- `LiveRiskEngineConfig.signed_binary_venues` naming `KALSHI`, so that the shared risk engine funds
+  an opening SELL at `1 - price`; or direct client calls; or a dedicated Kalshi-only node with
+  `LiveRiskEngineConfig.bypass=true`. Without either, a SELL is taken as a sale of held contracts,
+  and its collateral is not checked.
 
 :::warning
 Risk bypass disables every shared pre-trade risk check, including configured price, quantity,
@@ -1362,8 +1363,8 @@ cached orders. Keep clients active until their positions settle.
 - **Reconciliation**: Set `LiveExecutionEngineConfig.reconciliation_lookback_mins` to bound
   inactive-order and fill replay.
 - **Account model**: The execution factory constructs a USD cash account with netting OMS.
-- **Execution**: Use a dedicated Kalshi-only node with `LiveRiskEngineConfig.bypass=true` for order
-  writes. Ordinary risk-enabled submission and amendment are unsupported.
+- **Execution**: Name `KALSHI` in `LiveRiskEngineConfig.signed_binary_venues` for order writes, or use
+  a dedicated Kalshi-only node with `LiveRiskEngineConfig.bypass=true`.
 - **Examples**: The maintained examples show complete live-node wiring for both clients.
 
 ## Contributing

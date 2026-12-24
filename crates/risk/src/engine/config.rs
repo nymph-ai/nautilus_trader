@@ -62,6 +62,12 @@ pub struct RiskEngineConfig {
     /// Validated exits skip bounds that apply only to their placeholder quantity and notional.
     #[builder(default)]
     pub full_position_exit_venues: AHashSet<Venue>,
+    /// Venues that open a position by selling a binary option they do not hold, against cash.
+    ///
+    /// On a cash account at these venues a SELL that opens at `p` needs `1 - p` a contract, and a BUY
+    /// that closes a short needs nothing. Elsewhere a sale credits its price, as of a held token.
+    #[builder(default)]
+    pub signed_binary_venues: AHashSet<Venue>,
     /// Whether to emit additional debug logs.
     #[builder(default)]
     pub debug: bool,
@@ -123,6 +129,7 @@ mod tests {
         let config = RiskEngineConfig::builder().build().unwrap();
 
         assert!(config.full_position_exit_venues.is_empty());
+        assert!(config.signed_binary_venues.is_empty());
     }
 
     #[rstest]

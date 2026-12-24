@@ -59,6 +59,8 @@ class RiskEngineConfig:
     @property
     def full_position_exit_venues(self) -> list[model.Venue]: ...
     @property
+    def signed_binary_venues(self) -> list[model.Venue]: ...
+    @property
     def debug(self) -> bool: ...
     def __new__(
         cls,
@@ -67,5 +69,6 @@ class RiskEngineConfig:
         max_order_modify_rate: str | None = None,
         max_notional_per_order: typing.Mapping[str, typing.Any] | None = None,
         full_position_exit_venues: typing.Sequence[model.Venue] | None = None,
+        signed_binary_venues: typing.Sequence[model.Venue] | None = None,
         debug: bool | None = None,
     ) -> RiskEngineConfig: ...

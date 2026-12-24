@@ -216,6 +216,7 @@ fn test_deny_order_exceeding_max_notional(
         max_order_modify: RateLimit::new(5, DurationNanos::new(1000)),
         max_notional_per_order: AHashMap::new(),
         full_position_exit_venues: AHashSet::new(),
+        signed_binary_venues: AHashSet::new(),
     };
 
     let mut risk_engine = get_risk_engine(
@@ -368,6 +369,7 @@ fn config_fixture(
         max_order_modify,
         max_notional_per_order,
         full_position_exit_venues: AHashSet::new(),
+        signed_binary_venues: AHashSet::new(),
     }
 }
 
@@ -511,6 +513,7 @@ fn get_risk_engine(
         max_order_modify: RateLimit::new(5, DurationNanos::new(1000)),
         max_notional_per_order: AHashMap::new(),
         full_position_exit_venues: AHashSet::new(),
+        signed_binary_venues: AHashSet::new(),
     });
     let clock = clock.unwrap_or(Rc::new(RefCell::new(VirtualClock::new())));
     let portfolio = Portfolio::new(
@@ -532,6 +535,7 @@ fn get_risk_engine_for_full_position_exit(
         max_order_modify: RateLimit::new(5, DurationNanos::new(1000)),
         max_notional_per_order: AHashMap::new(),
         full_position_exit_venues: [venue].into_iter().collect(),
+        signed_binary_venues: AHashSet::new(),
     };
     get_risk_engine(cache, Some(config), None, false)
 }
@@ -12468,6 +12472,7 @@ fn test_set_trading_state_publishes_trading_state_changed_event() {
         max_order_modify: RateLimit::new(50, DurationNanos::from_secs(1)),
         max_notional_per_order: AHashMap::new(),
         full_position_exit_venues: [Venue::from("BINANCE")].into_iter().collect(),
+        signed_binary_venues: AHashSet::new(),
     };
 
     let mut risk_engine = get_risk_engine(None, Some(config), None, false);
@@ -12535,6 +12540,7 @@ fn test_reset_restores_trading_state_and_config_notionals() {
         max_order_modify: RateLimit::new(5, DurationNanos::new(1000)),
         max_notional_per_order: config_notionals,
         full_position_exit_venues: AHashSet::new(),
+        signed_binary_venues: AHashSet::new(),
     };
 
     let mut risk_engine = get_risk_engine(None, Some(config), None, false);
@@ -15681,6 +15687,134 @@ fn order_list_denials(events: &[OrderEventAny]) -> Vec<(ClientOrderId, Ustr)> {
             (denied.client_order_id, denied.reason)
         })
         .collect()
+}
+
+// CASH account in USD at a venue where a SELL opens NO against cash (Kalshi shape), short `held`.
+fn signed_binary_engine(
+    mut cache: Cache,
+    free: Decimal,
+    held: Option<&str>,
+) -> (RiskEngine, InstrumentAny) {
+    let instrument = InstrumentAny::BinaryOption(binary_option());
+    cache.add_instrument(instrument.clone()).unwrap();
+    let usdc = Currency::USDC();
+    let account_id = AccountId::from("POLYMARKET-001");
+    let free = Money::from_decimal(free, usdc).unwrap();
+    let state = AccountState::new(
+        account_id,
+        AccountType::Cash,
+        vec![AccountBalance::new(free, Money::zero(usdc), free)],
+        vec![],
+        true,
+        UUID4::new(),
+        UnixNanos::from(0),
+        UnixNanos::from(0),
+        Some(usdc),
+    );
+    cache
+        .add_account(AccountAny::Cash(CashAccount::new(state, true, false)))
+        .unwrap();
+
+    if let Some(quantity) = held {
+        let entry = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from(quantity))
+            .build();
+        let mut fill = order_filled(
+            &entry,
+            &instrument,
+            None,
+            Some(account_id),
+            Some(VenueOrderId::from("V-SIGNED")),
+            None,
+            None,
+            Some(Price::from("0.040")),
+            None,
+            None,
+            None,
+        );
+        fill.position_id = Some(PositionId::from("P-SIGNED"));
+        let position = Position::new(&instrument, fill);
+        cache.add_position(&position, OmsType::Netting).unwrap();
+    }
+
+    let config = RiskEngineConfig {
+        signed_binary_venues: [instrument.id().venue].into_iter().collect(),
+        ..Default::default()
+    };
+    let engine = get_risk_engine(
+        Some(Rc::new(RefCell::new(cache))),
+        Some(config),
+        None,
+        false,
+    );
+    (engine, instrument)
+}
+
+#[rstest]
+#[case::affordable("10.00", None, &[(OrderSide::Sell, "10.00", "0.040")], &[])] // 10 x 0.96 = 9.60
+#[case::over_free_cash("10.00", None, &[(OrderSide::Sell, "11.00", "0.040")], &[0])] // 10.56, not 0.44
+#[case::second_of_two("10.00", None, &[(OrderSide::Sell, "6.00", "0.040"), (OrderSide::Sell, "6.00", "0.040")], &[1])]
+#[case::buy_beside_sell("10.00", None, &[(OrderSide::Sell, "10.00", "0.040"), (OrderSide::Buy, "1.00", "0.500")], &[1])]
+#[case::closing_needs_no_cash("0.00", Some("10.00"), &[(OrderSide::Buy, "10.00", "0.040")], &[])]
+#[case::closing_too_much("0.00", Some("10.00"), &[(OrderSide::Buy, "11.00", "0.040")], &[0])]
+fn test_signed_binary_sell_is_funded_at_one_less_its_price(
+    trader_id: TraderId,
+    strategy_id_ema_cross: StrategyId,
+    process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
+    simple_cache: Cache,
+    #[case] free: &str,
+    #[case] held: Option<&str>,
+    #[case] orders: &[(OrderSide, &str, &str)],
+    #[case] denied: &[usize],
+) {
+    let (mut risk_engine, instrument) =
+        signed_binary_engine(simple_cache, free.parse().unwrap(), held);
+    let client_id = ClientId::from("POLYMARKET");
+    let mut ids = Vec::new();
+
+    for (index, (side, quantity, price)) in orders.iter().enumerate() {
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from(format!("O-SIGNED-{index}").as_str()))
+            .side(*side)
+            .quantity(Quantity::from(*quantity))
+            .price(Price::from(*price))
+            .build();
+        ids.push(order.client_order_id());
+        risk_engine
+            .cache()
+            .borrow_mut()
+            .add_order(order.clone(), None, Some(client_id), false)
+            .unwrap();
+        risk_engine.execute(TradingCommand::SubmitOrder(SubmitOrder::new(
+            trader_id,
+            Some(client_id),
+            strategy_id_ema_cross,
+            instrument.id(),
+            order.client_order_id(),
+            order.init_event().clone(),
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from(0),
+            None,
+        )));
+    }
+
+    let refused: Vec<_> = get_process_order_event_handler_messages(&process_order_event_handler)
+        .iter()
+        .map(|event| event.client_order_id())
+        .collect();
+    let expected: Vec<_> = denied.iter().map(|index| ids[*index]).collect();
+    assert_eq!(refused, expected);
+    assert_eq!(
+        get_execute_order_event_handler_messages(&execute_order_event_handler).len(),
+        orders.len() - denied.len()
+    );
 }
 
 #[rstest]
