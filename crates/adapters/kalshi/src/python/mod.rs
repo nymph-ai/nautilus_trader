@@ -25,6 +25,7 @@ use nautilus_core::{
     python::{to_pyruntime_err, to_pyvalue_err},
     register_pyo3_constants,
 };
+use nautilus_model::data::ensure_rust_extractor_registered;
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::prelude::*;
 
@@ -35,6 +36,10 @@ use crate::{
     },
     config::{KalshiDataClientConfig, KalshiExecutionClientConfig},
     factories::{KalshiDataClientFactory, KalshiExecutionClientFactory},
+    feeds::{
+        HTTP_FEED, HttpFeedClientConfig, HttpFeedClientFactory, HttpFeedUpdate,
+        register_http_feed_custom_data,
+    },
 };
 
 #[expect(clippy::needless_pass_by_value)]
@@ -89,6 +94,29 @@ fn extract_kalshi_exec_config(
     }
 }
 
+#[expect(clippy::needless_pass_by_value)]
+fn extract_http_feed_factory(
+    py: Python<'_>,
+    factory: Py<PyAny>,
+) -> PyResult<Box<dyn DataClientFactory>> {
+    match factory.extract::<HttpFeedClientFactory>(py) {
+        Ok(factory) => Ok(Box::new(factory)),
+        Err(e) => Err(to_pyvalue_err(format!(
+            "Failed to extract HttpFeedClientFactory: {e}"
+        ))),
+    }
+}
+
+#[expect(clippy::needless_pass_by_value)]
+fn extract_http_feed_config(py: Python<'_>, config: Py<PyAny>) -> PyResult<Box<dyn ClientConfig>> {
+    match config.extract::<HttpFeedClientConfig>(py) {
+        Ok(config) => Ok(Box::new(config)),
+        Err(e) => Err(to_pyvalue_err(format!(
+            "Failed to extract HttpFeedClientConfig: {e}"
+        ))),
+    }
+}
+
 /// Loaded as `nautilus_trader._libnautilus.kalshi`.
 ///
 /// # Errors
@@ -99,6 +127,7 @@ pub fn kalshi(m: &Bound<'_, PyModule>) -> PyResult<()> {
     register_pyo3_constants!(
         "nautilus_trader.adapters.kalshi",
         m,
+        HTTP_FEED,
         KALSHI,
         KALSHI_CLIENT_ID = *KALSHI_CLIENT_ID,
         KALSHI_VENUE = *KALSHI_VENUE,
@@ -108,6 +137,11 @@ pub fn kalshi(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<KalshiDataClientFactory>()?;
     m.add_class::<KalshiExecutionClientConfig>()?;
     m.add_class::<KalshiExecutionClientFactory>()?;
+    m.add_class::<HttpFeedClientConfig>()?;
+    m.add_class::<HttpFeedClientFactory>()?;
+    m.add_class::<HttpFeedUpdate>()?;
+    register_http_feed_custom_data();
+    let _result = ensure_rust_extractor_registered::<HttpFeedUpdate>();
     register_extractors()
 }
 
@@ -139,6 +173,12 @@ fn register_extractors_once() -> Result<(), String> {
             extract_kalshi_exec_config,
         )
         .map_err(|e| format!("Failed to register Kalshi exec config extractor: {e}"))?;
+    registry
+        .register_factory_extractor(HTTP_FEED.to_string(), extract_http_feed_factory)
+        .map_err(|e| format!("Failed to register HTTP feed factory extractor: {e}"))?;
+    registry
+        .register_config_extractor("HttpFeedClientConfig".to_string(), extract_http_feed_config)
+        .map_err(|e| format!("Failed to register HTTP feed config extractor: {e}"))?;
 
     Ok(())
 }

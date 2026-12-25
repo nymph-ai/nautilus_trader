@@ -20,6 +20,7 @@ use pyo3::prelude::*;
 use crate::{
     common::consts::KALSHI,
     factories::{KalshiDataClientFactory, KalshiExecutionClientFactory},
+    feeds::{HTTP_FEED, HttpFeedClientFactory},
 };
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
@@ -55,5 +56,20 @@ impl KalshiExecutionClientFactory {
     #[pyo3(name = "name")]
     fn py_name(&self) -> &'static str {
         KALSHI
+    }
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl HttpFeedClientFactory {
+    /// Factory for creating HTTP feed clients.
+    #[new]
+    fn py_new() -> Self {
+        Self
+    }
+
+    #[pyo3(name = "name")]
+    fn py_name(&self) -> &'static str {
+        HTTP_FEED
     }
 }

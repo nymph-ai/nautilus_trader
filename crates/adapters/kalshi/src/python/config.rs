@@ -24,6 +24,7 @@ use pyo3::prelude::*;
 use crate::{
     common::enums::KalshiEnvironment,
     config::{KalshiDataClientConfig, KalshiExecutionClientConfig},
+    feeds::HttpFeedClientConfig,
 };
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
@@ -463,5 +464,16 @@ mod tests {
 
             assert!(!module.hasattr("KalshiExecClientConfig").unwrap());
         });
+    }
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl HttpFeedClientConfig {
+    /// Configuration for the HTTP feed client.
+    #[new]
+    #[pyo3(signature = (timeout_secs = None))]
+    fn py_new(timeout_secs: Option<u64>) -> Self {
+        timeout_secs.map_or_else(Self::default, |timeout_secs| Self { timeout_secs })
     }
 }

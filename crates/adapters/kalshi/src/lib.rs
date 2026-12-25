@@ -36,6 +36,7 @@
 //!
 //! Feature flags control code inclusion for Rust builds and Python bindings:
 //!
+//! - `arrow`: Enables Arrow schemas for the custom data, so the catalog can hold it.
 //! - `examples`: Enables book stress scenarios.
 //! - `extension-module`: Builds as a Python extension module.
 //! - `fuzz`: Enables libFuzzer integration for fuzz targets.
@@ -67,6 +68,7 @@ pub mod config;
 pub mod data;
 pub mod execution;
 pub mod factories;
+pub mod feeds;
 pub mod http;
 pub mod providers;
 pub mod websocket;

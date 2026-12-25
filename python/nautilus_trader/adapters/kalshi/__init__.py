@@ -21,9 +21,13 @@ from nautilus_trader._libnautilus.kalshi import *  # noqa: F403 (undefined-local
 
 
 __all__ = [
+    "HTTP_FEED",
     "KALSHI",
     "KALSHI_CLIENT_ID",
     "KALSHI_VENUE",
+    "HttpFeedClientConfig",
+    "HttpFeedClientFactory",
+    "HttpFeedUpdate",
     "KalshiDataClientConfig",
     "KalshiDataClientFactory",
     "KalshiEnvironment",
