@@ -3093,6 +3093,58 @@ mod tests {
     }
 
     #[rstest]
+    fn a_fill_told_across_a_reconnect_is_applied_once(#[values(true, false)] heard_before: bool) {
+        let (instrument, source, report, mut state, message) = resting(OrderSide::Buy, true);
+        let (emitter, mut output) = emitter();
+        assert_eq!(
+            heard_before
+                && state
+                    .apply_fill_message(&message, &instrument, &emitter)
+                    .unwrap(),
+            heard_before
+        );
+
+        // The stream comes back: until REST has proved the account again, its messages wait
+        state.rebase();
+        assert!(
+            !state
+                .apply_fill_message(&message, &instrument, &emitter)
+                .unwrap()
+        );
+        let plan = state
+            .plan_order(
+                &source,
+                &[report.clone()],
+                &instrument,
+                &emitter,
+                UnixNanos::from(9),
+            )
+            .unwrap();
+        state
+            .apply_plans(plan.into_iter().collect(), &emitter)
+            .unwrap();
+        state.prove_positions();
+        assert!(
+            !state
+                .apply_fill_message(&message, &instrument, &emitter)
+                .unwrap()
+        );
+
+        let ExecutionEvent::Order(OrderEventAny::Filled(filled)) = output.try_recv().unwrap()
+        else {
+            panic!("expected fill");
+        };
+        assert_eq!(filled.trade_id, report.trade_id);
+        assert!(output.try_recv().is_err(), "one trade, one fill");
+        assert_eq!(
+            state.orders[&report.client_order_id.unwrap()]
+                .order
+                .filled_qty(),
+            report.last_qty
+        );
+    }
+
+    #[rstest]
     fn a_later_fill_from_rest_follows_one_from_a_message() {
         let (instrument, mut source, report, mut state, message) = resting(OrderSide::Buy, true);
         let (emitter, mut output) = emitter();
