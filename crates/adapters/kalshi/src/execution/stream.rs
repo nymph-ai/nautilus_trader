@@ -59,6 +59,15 @@ use crate::{
     },
 };
 
+/// Between REST passes that nothing asked for, once the account is proved. A notice, a refresh or a
+/// reconnect still starts one at once; this only bounds how long a change without a notice goes unseen.
+const IDLE_RECOVERY: Duration = Duration::from_secs(20);
+
+/// Whether a tick starts a pass. Anything unproved is retried on every tick.
+fn recovery_due(active: bool, ready: bool, since_complete: Option<Duration>) -> bool {
+    active && !(ready && since_complete.is_some_and(|elapsed| elapsed < IDLE_RECOVERY))
+}
+
 pub(super) enum PrivateStreamCommand {
     Refresh,
 }
@@ -100,6 +109,7 @@ impl PrivateStream {
 
         let mut interval = time::interval(Duration::from_secs(1));
         interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        let mut completed: Option<time::Instant> = None;
 
         loop {
             let recover = tokio::select! {
@@ -140,7 +150,11 @@ impl PrivateStream {
                         log::info!("Kalshi private stream reconnected");
                     }
 
-                    self.ws_client.is_active()
+                    recovery_due(
+                        self.ws_client.is_active(),
+                        self.ready.load(Ordering::Acquire),
+                        completed.map(|at| at.elapsed()),
+                    )
                 },
             };
 
@@ -153,6 +167,8 @@ impl PrivateStream {
                 () = cancellation.cancelled() => break,
                 result = self.recover(&mut receiver) => result,
             };
+
+            completed = matches!(result, Ok(RecoveryOutcome::Complete)).then(time::Instant::now);
 
             match result {
                 Ok(RecoveryOutcome::Complete) => {
@@ -1199,6 +1215,25 @@ mod tests {
             PrivateStreamCommand::next_refresh(&mut requests)
                 .await
                 .is_none()
+        );
+    }
+
+    #[rstest]
+    #[case::never_complete(true, true, None, true)]
+    #[case::just_proved(true, true, Some(0), false)]
+    #[case::still_fresh(true, true, Some(19), false)]
+    #[case::stale(true, true, Some(20), true)]
+    #[case::unproved(true, false, Some(0), true)]
+    #[case::transport_down(false, false, None, false)]
+    fn an_idle_account_is_read_again_only_when_stale(
+        #[case] active: bool,
+        #[case] ready: bool,
+        #[case] since_complete: Option<u64>,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(
+            recovery_due(active, ready, since_complete.map(Duration::from_secs)),
+            expected
         );
     }
 
