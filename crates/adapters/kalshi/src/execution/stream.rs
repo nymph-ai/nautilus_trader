@@ -2273,6 +2273,133 @@ mod tests {
     }
 
     #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[case::nothing_ever_filled(false)]
+    #[case::a_fill_is_not_yet_applied(true)]
+    #[tokio::test]
+    async fn a_final_close_of_a_market_never_held_does_not_stop_recovery(#[case] noticed: bool) {
+        use futures_util::StreamExt;
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let http_address = listener.local_addr().unwrap();
+            let websocket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ws_address = websocket.local_addr().unwrap();
+            let mut fixtures: serde_json::Value =
+                serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+            fixtures["balance"]["balance_dollars"] = "1.0001".into();
+            let definitions: serde_json::Value =
+                serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+            let market_json = definitions["definitions"]["settled"]["market"].clone();
+            let market: crate::http::models::Market =
+                serde_json::from_value(market_json.clone()).unwrap();
+            let event =
+                serde_json::from_value(definitions["definitions"]["settled"]["event"].clone())
+                    .unwrap();
+            let instrument =
+                crate::http::parse::parse_instrument(&market, &event, UnixNanos::from(1))
+                    .unwrap();
+            let id = instrument.id;
+            let settled_at = timestamp(&market.settlement_ts).unwrap();
+            let market_reply = serde_json::json!({"market": market_json});
+
+            let transport = KalshiDataClientConfig {
+                api_key_id: Some("settlement-test".into()),
+                private_key: Some(keys::rsa_pkcs8().into()),
+                base_url_http: Some(format!("http://{http_address}").into()),
+                base_url_ws: Some(format!("ws://{ws_address}/ws").into()),
+                ..Default::default()
+            };
+
+            let mut private = stream(&transport);
+            let server = serve_recovery(listener, Arc::default(), move |target| {
+                let path = target.split('?').next().unwrap();
+                let body = match path {
+                    "/account/limits" => &fixtures["limits"],
+                    "/account/endpoint_costs" => &fixtures["costs"],
+                    "/portfolio/balance" => &fixtures["balance"],
+                    "/historical/cutoff" => &fixtures["cutoff"],
+                    "/portfolio/orders" | "/historical/orders" => &fixtures["empty_orders"],
+                    "/portfolio/fills" | "/historical/fills" => &fixtures["empty_fills"],
+                    "/portfolio/positions" | "/historical/positions" => {
+                        &fixtures["empty_positions"]
+                    }
+                    _ if path.starts_with("/markets/") => &market_reply,
+                    _ => panic!("unexpected request {target}"),
+                };
+
+                (200, body.clone())
+            });
+
+            let http = tokio::spawn(server); // tokio-import-ok
+
+            let sockets = tokio::spawn(async move { // tokio-import-ok
+                loop {
+                    let (socket, _) = websocket.accept().await.unwrap();
+                    let mut ws_client = tokio_tungstenite::accept_async(socket).await.unwrap();
+                    while ws_client.next().await.is_some() {}
+                }
+            });
+
+            private.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
+            let (ws_client, _transport_events) = KalshiWebSocketClient::new(transport).unwrap();
+            ws_client.connect().await.unwrap();
+            private.ws_client = ws_client.clone();
+            private.config.exchange_index = 2;
+            private.definitions.write().unwrap().insert(id, instrument);
+
+            // An order was placed and canceled unfilled: the market is tracked, but no position was
+            // ever cached for it, and Kalshi lists none
+            {
+                let mut state = private.state.lock().unwrap();
+                assert!(!state.positions.contains_key(&id));
+
+                if noticed {
+                    let mut notice = serde_json::from_str::<serde_json::Value>(include_str!(
+                        "../../test_data/websocket_messages.json"
+                    ))
+                    .unwrap()["position_notice"]
+                        .clone();
+                    notice["msg"]["market_ticker"] = market.ticker.clone().into();
+                    notice["msg"]["position_fp"] = "0.75".into();
+                    state
+                        .notice(&serde_json::from_value(notice).unwrap(), false)
+                        .unwrap();
+                }
+
+                let mut barrier = state.barrier.lock().unwrap();
+                barrier.track(id);
+                barrier
+                    .prepare(id, Decimal::ZERO, settled_at, Decimal::ZERO)
+                    .unwrap();
+                assert_eq!(barrier.requested().len(), 1);
+            }
+
+            let (output, _events) = tokio::sync::mpsc::unbounded_channel();
+            private.emitter.set_sender(output);
+            let (_pending, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+            let outcome = private.recover(&mut receiver).await;
+
+            {
+                let state = private.state.lock().unwrap();
+                assert!(outcome.is_ok(), "{outcome:?}");
+                assert_eq!(matches!(outcome, Ok(RecoveryOutcome::Complete)), !noticed);
+                assert_eq!(
+                    state.positions.get(&id).copied(),
+                    (!noticed).then_some(Decimal::ZERO)
+                );
+                assert_eq!(state.notices_positions.contains_key(&id), noticed);
+            }
+
+            ws_client.stop().await.unwrap();
+            http.abort();
+            sockets.abort();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
     #[tokio::test]
     async fn released_closes_do_not_repeat_metadata_reads_or_lose_late_fill_protection() {
         use std::sync::atomic::AtomicUsize;
