@@ -59,13 +59,28 @@ use crate::{
     },
 };
 
-/// Between REST passes that nothing asked for, once the account is proved. A notice, a refresh or a
-/// reconnect still starts one at once; this only bounds how long a change without a notice goes unseen.
-const IDLE_RECOVERY: Duration = Duration::from_secs(20);
+/// Seconds between REST passes that nothing asked for, once the account is proved and the stream has run for
+/// [`IDLE_RECOVERY_WARMUP`]. Unset, every tick starts one. A notice, a refresh or a reconnect still starts one at
+/// once; this only bounds how long a change without a notice goes unseen.
+const IDLE_RECOVERY_ENV: &str = "NAUTILUS_KALSHI_IDLE_RECOVERY_SECS";
+
+/// A connecting client waits on passes no notice asks for.
+const IDLE_RECOVERY_WARMUP: Duration = Duration::from_secs(120);
+
+fn idle_recovery(value: Option<&str>) -> Duration {
+    value
+        .and_then(|value| value.trim().parse().ok())
+        .map_or(Duration::ZERO, Duration::from_secs)
+}
 
 /// Whether a tick starts a pass. Anything unproved is retried on every tick.
-fn recovery_due(active: bool, ready: bool, since_complete: Option<Duration>) -> bool {
-    active && !(ready && since_complete.is_some_and(|elapsed| elapsed < IDLE_RECOVERY))
+fn recovery_due(
+    active: bool,
+    ready: bool,
+    since_complete: Option<Duration>,
+    idle: Duration,
+) -> bool {
+    active && !(ready && since_complete.is_some_and(|elapsed| elapsed < idle))
 }
 
 pub(super) enum PrivateStreamCommand {
@@ -109,6 +124,8 @@ impl PrivateStream {
 
         let mut interval = time::interval(Duration::from_secs(1));
         interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        let idle = idle_recovery(std::env::var(IDLE_RECOVERY_ENV).ok().as_deref());
+        let started = time::Instant::now();
         let mut completed: Option<time::Instant> = None;
 
         loop {
@@ -154,6 +171,11 @@ impl PrivateStream {
                         self.ws_client.is_active(),
                         self.ready.load(Ordering::Acquire),
                         completed.map(|at| at.elapsed()),
+                        if started.elapsed() < IDLE_RECOVERY_WARMUP {
+                            Duration::ZERO
+                        } else {
+                            idle
+                        },
                     )
                 },
             };
@@ -1219,22 +1241,37 @@ mod tests {
     }
 
     #[rstest]
-    #[case::never_complete(true, true, None, true)]
-    #[case::just_proved(true, true, Some(0), false)]
-    #[case::still_fresh(true, true, Some(19), false)]
-    #[case::stale(true, true, Some(20), true)]
-    #[case::unproved(true, false, Some(0), true)]
-    #[case::transport_down(false, false, None, false)]
+    #[case::never_complete(true, true, None, 20, true)]
+    #[case::just_proved(true, true, Some(0), 20, false)]
+    #[case::still_fresh(true, true, Some(19), 20, false)]
+    #[case::stale(true, true, Some(20), 20, true)]
+    #[case::unproved(true, false, Some(0), 20, true)]
+    #[case::transport_down(false, false, None, 20, false)]
+    #[case::unset_never_rests(true, true, Some(0), 0, true)]
     fn an_idle_account_is_read_again_only_when_stale(
         #[case] active: bool,
         #[case] ready: bool,
         #[case] since_complete: Option<u64>,
+        #[case] idle: u64,
         #[case] expected: bool,
     ) {
         assert_eq!(
-            recovery_due(active, ready, since_complete.map(Duration::from_secs)),
+            recovery_due(
+                active,
+                ready,
+                since_complete.map(Duration::from_secs),
+                Duration::from_secs(idle)
+            ),
             expected
         );
+    }
+
+    #[rstest]
+    #[case(None, 0)]
+    #[case(Some("20"), 20)]
+    #[case(Some("soon"), 0)]
+    fn idle_recovery_is_off_unless_set(#[case] value: Option<&str>, #[case] expected: u64) {
+        assert_eq!(idle_recovery(value), Duration::from_secs(expected));
     }
 
     #[rstest]
