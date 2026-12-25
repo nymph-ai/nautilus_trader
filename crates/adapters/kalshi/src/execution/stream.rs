@@ -2388,7 +2388,7 @@ mod tests {
                 let mut barrier = state.barrier.lock().unwrap();
                 barrier.track(id);
                 barrier
-                    .prepare(id, Decimal::ZERO, settled_at, Decimal::ZERO)
+                    .prepare(id, Decimal::ONE, settled_at, Decimal::ZERO)
                     .unwrap();
                 assert_eq!(barrier.requested().len(), 1);
             }
