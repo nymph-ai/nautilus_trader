@@ -79,6 +79,7 @@ pub struct PrivateState {
     pub(super) external_leaves: HashMap<(InstrumentId, OrderSide), Decimal>,
     positions_ts: HashMap<InstrumentId, UnixNanos>,
     positions_initialized: bool,
+    positions_proved: bool,
     positions_unproven: HashMap<InstrumentId, (Decimal, UnixNanos)>,
     notices_fills: HashMap<TradeId, FillNotice>,
     covered_fills: HashMap<InstrumentId, UnixNanos>,
@@ -120,6 +121,7 @@ impl PrivateState {
             external_leaves: HashMap::new(),
             positions_ts: HashMap::new(),
             positions_initialized: false,
+            positions_proved: false,
             positions_unproven: HashMap::new(),
             notices_fills: HashMap::new(),
             covered_fills: HashMap::new(),
@@ -140,6 +142,7 @@ impl PrivateState {
     pub(super) fn rebase(&mut self) {
         self.ledger.rebase();
         self.positions_initialized = false;
+        self.positions_proved = false;
         self.invalidate();
     }
 
@@ -705,6 +708,154 @@ impl PrivateState {
         instrument_id?;
         order?;
         Ok(())
+    }
+
+    /// Records that a full recovery pass matched every position: a market it did not name has none.
+    pub(super) fn prove_positions(&mut self) {
+        self.positions_proved = true;
+    }
+
+    /// Applies one owned fill from its private notification, before REST shows it.
+    ///
+    /// The notice stays recorded, so the recovery pass it starts still proves the fill, the order and the account;
+    /// that pass finds the trade accounted for and does not repeat it. Returns `Ok(false)` when the fill is left
+    /// to recovery: positions are not proved yet, the order is unknown, external or closed, its terms are being
+    /// changed, or the market is settling.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the notification is partial or contradicts the order. Nothing is applied then.
+    pub(super) fn apply_fill_message(
+        &mut self,
+        value: &serde_json::Value,
+        instrument: &BinaryOption,
+        emitter: &ExecutionEventEmitter,
+    ) -> anyhow::Result<bool> {
+        let text = |key| {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .filter(|text| !text.is_empty())
+        };
+        let venue_id =
+            VenueOrderId::new_checked(text("order_id").context("fill notification lacks order")?)?;
+        let sent = text("client_order_id")
+            .map(ClientOrderId::new_checked)
+            .transpose()?;
+        let Some(id) = self.bindings.get(&venue_id).copied().or(sent) else {
+            return Ok(false);
+        };
+        anyhow::ensure!(
+            sent.is_none_or(|sent| sent == id),
+            "fill notification order identities disagree"
+        );
+
+        let Some(order) = self.orders.get(&id).map(|context| &context.order) else {
+            return Ok(false);
+        };
+
+        if !self.positions_proved
+            || self.reports_admitted
+            || order.strategy_id().is_external()
+            || order.is_closed()
+            || self
+                .mutations
+                .get(&id)
+                .is_some_and(|pending| pending.terms.is_some())
+            || self
+                .barrier
+                .lock()
+                .expect("settlement barrier lock")
+                .sealed(instrument.id)
+        {
+            return Ok(false);
+        }
+
+        let now = get_atomic_clock_realtime().get_time_ns();
+        let fill = reports::fill_message(value, instrument, emitter.account_id(), id, now)?;
+
+        if self.fill_accounted(id, fill.trade_id) || order.trade_ids().contains(&&fill.trade_id) {
+            return Ok(false);
+        }
+
+        anyhow::ensure!(
+            order.instrument_id() == instrument.id
+                && order.order_type() == OrderType::Limit
+                && order.order_side() == fill.order_side
+                && order.venue_order_id().is_none_or(|known| known == venue_id)
+                && order
+                    .account_id()
+                    .is_none_or(|account| account == fill.account_id)
+                && fill.last_qty <= order.leaves_qty(),
+            "fill notification contradicts its order"
+        );
+
+        let original = order.clone();
+        let mut result = original.clone();
+        let mut before = Vec::new();
+
+        // The notification can overtake the acknowledgement of its own order
+        if result.venue_order_id().is_none() {
+            let event = OrderEventAny::Accepted(OrderAccepted::new(
+                result.trader_id(),
+                result.strategy_id(),
+                instrument.id,
+                id,
+                venue_id,
+                fill.account_id,
+                UUID4::new(),
+                fill.ts_event,
+                now,
+                false,
+            ));
+            result.apply(event.clone())?;
+            before.push(event);
+        }
+
+        let event = OrderEventAny::Filled(OrderFilled::new(
+            result.trader_id(),
+            result.strategy_id(),
+            instrument.id,
+            id,
+            venue_id,
+            fill.account_id,
+            fill.trade_id,
+            fill.order_side,
+            result.order_type(),
+            fill.last_qty,
+            fill.last_px,
+            Currency::USD(),
+            fill.liquidity_side,
+            UUID4::new(),
+            fill.ts_event,
+            now,
+            false,
+            None,
+            Some(fill.commission),
+            None,
+        ));
+        result.apply(event.clone())?;
+
+        // Proved positions name every market held, so an absent one is flat
+        self.positions.entry(instrument.id).or_insert(Decimal::ZERO);
+        // Only a complete fill settles the order's own terms; the rest waits for REST
+        let mapped = result.is_closed();
+        self.apply_plans(
+            vec![OrderPlan {
+                original,
+                venue_id,
+                before,
+                after: Vec::new(),
+                external: None,
+                external_before: None,
+                source_ts: fill.ts_event,
+                fresh: vec![(Some(event), fill)],
+                result,
+                mapped,
+            }],
+            emitter,
+        )?;
+        Ok(true)
     }
 
     pub(super) fn check_startup_cash(
@@ -1693,6 +1844,7 @@ impl PrivateState {
             self.session = UUID4::new().to_string();
             self.epoch = None;
             self.reports_admitted = true;
+            self.positions_proved = false;
             barrier.invalidate(&self.session);
         }
 
@@ -1912,7 +2064,9 @@ impl PrivateState {
                         "venue position {id} at {opening} awaits its fills or adoption"
                     );
                     self.positions_unproven.remove(&id);
-                    log::warn!("Adopting venue position {id} at {opening} without opening evidence");
+                    log::warn!(
+                        "Adopting venue position {id} at {opening} without opening evidence"
+                    );
                     return Ok(opening);
                 }
                 return Err(RecoveryContextError::Position.into());
@@ -2799,6 +2953,248 @@ mod tests {
 
         emitter.set_sender(sender);
         (emitter, receiver)
+    }
+
+    /// An owned, acknowledged order for 2.00 at 0.60 in a proved account, and its venue record with 0.75 filled.
+    fn resting(
+        side: OrderSide,
+        acknowledged: bool,
+    ) -> (BinaryOption, VenueOrder, FillReport, PrivateState, Value) {
+        let instrument = instrument();
+        let mut source = source(&instrument, side);
+        source.yes_price_dollars = FixedPoint(Decimal::new(60, 2));
+        source.no_price_dollars = FixedPoint(Decimal::new(40, 2));
+        let (emitter, _output) = emitter();
+        let report = report(&source, &instrument, emitter.account_id());
+        let mut state = state(submitted(&instrument, side, "client-a"), &instrument);
+        state.prove_positions();
+        if acknowledged {
+            let (emitter, _output) = self::emitter();
+            state
+                .acknowledge(
+                    report.client_order_id.unwrap(),
+                    report.venue_order_id,
+                    timestamp(&source.created_time).unwrap(),
+                    Decimal::ZERO,
+                    &emitter,
+                )
+                .unwrap();
+        }
+        let message = serde_json::json!({
+            "trade_id": report.trade_id.to_string(),
+            "order_id": source.order_id,
+            "client_order_id": source.client_order_id,
+            "market_ticker": source.ticker,
+            "book_side": source.book_side,
+            "outcome_side": source.outcome_side,
+            "count_fp": "0.75",
+            "yes_price_dollars": "0.6000",
+            "fee_cost": report.commission.as_decimal().to_string(),
+            "is_taker": report.liquidity_side == LiquiditySide::Taker,
+            "ts_ms": report.ts_event.as_u64() / 1_000_000,
+        });
+        (instrument, source, report, state, message)
+    }
+
+    #[rstest]
+    fn a_fill_message_is_applied_once_and_rest_proves_it(
+        #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+        #[values(true, false)] acknowledged: bool,
+    ) {
+        let (instrument, source, report, mut state, message) = resting(side, acknowledged);
+        let (emitter, mut output) = emitter();
+        assert!(
+            state
+                .apply_fill_message(&message, &instrument, &emitter)
+                .unwrap()
+        );
+
+        if !acknowledged {
+            assert!(matches!(
+                output.try_recv().unwrap(),
+                ExecutionEvent::Order(OrderEventAny::Accepted(event)) if event.venue_order_id == report.venue_order_id
+            ));
+        }
+
+        let ExecutionEvent::Order(OrderEventAny::Filled(filled)) = output.try_recv().unwrap()
+        else {
+            panic!("expected fill");
+        };
+        assert_eq!(filled.trade_id, report.trade_id);
+        assert_eq!(filled.order_side, side);
+        assert_eq!(filled.last_qty, report.last_qty);
+        assert_eq!(filled.last_px, report.last_px);
+        assert_eq!(filled.commission, Some(report.commission));
+        assert_eq!(filled.liquidity_side, report.liquidity_side);
+
+        // The same message again, the late acknowledgement and REST add nothing
+        assert!(
+            !state
+                .apply_fill_message(&message, &instrument, &emitter)
+                .unwrap()
+        );
+        state
+            .acknowledge(
+                report.client_order_id.unwrap(),
+                report.venue_order_id,
+                report.ts_event,
+                report.last_qty.as_decimal(),
+                &emitter,
+            )
+            .unwrap();
+        let plan = state
+            .plan_order(
+                &source,
+                &[report.clone()],
+                &instrument,
+                &emitter,
+                UnixNanos::from(9),
+            )
+            .unwrap();
+        state
+            .apply_plans(plan.into_iter().collect(), &emitter)
+            .unwrap();
+        assert!(output.try_recv().is_err());
+        let net = if side == OrderSide::Buy { 75 } else { -75 };
+        assert_eq!(state.positions[&instrument.id], Decimal::new(net, 2));
+        assert_eq!(
+            state.orders[&report.client_order_id.unwrap()]
+                .order
+                .filled_qty(),
+            report.last_qty
+        );
+    }
+
+    #[rstest]
+    fn a_snapshot_older_than_the_fill_message_changes_nothing() {
+        let (instrument, mut source, report, mut state, mut message) =
+            resting(OrderSide::Sell, true);
+        let (emitter, mut output) = emitter();
+        let traded = report.ts_event.as_u64() + 1_000_000_000;
+        message["ts_ms"] = (traded / 1_000_000).into();
+        assert!(
+            state
+                .apply_fill_message(&message, &instrument, &emitter)
+                .unwrap()
+        );
+        output.try_recv().unwrap();
+        source.fill_count_fp = FixedPoint(Decimal::ZERO);
+        source.remaining_count_fp = FixedPoint(Decimal::TWO);
+        source.last_update_time = source.created_time.clone();
+        assert!(
+            timestamp(&source.last_update_time).unwrap() < UnixNanos::from(traded - 1_000_000),
+            "the snapshot is older than the trade"
+        );
+        let plan = state
+            .plan_order(&source, &[], &instrument, &emitter, UnixNanos::from(9))
+            .unwrap();
+        assert!(plan.is_none());
+        assert!(output.try_recv().is_err());
+    }
+
+    #[rstest]
+    fn a_later_fill_from_rest_follows_one_from_a_message() {
+        let (instrument, mut source, report, mut state, message) = resting(OrderSide::Buy, true);
+        let (emitter, mut output) = emitter();
+        assert!(
+            state
+                .apply_fill_message(&message, &instrument, &emitter)
+                .unwrap()
+        );
+        output.try_recv().unwrap();
+        source.fill_count_fp = FixedPoint(Decimal::TWO);
+        source.remaining_count_fp = FixedPoint(Decimal::ZERO);
+        source.status = VenueStatus::Executed;
+        let mut second = report.clone();
+        second.trade_id = TradeId::from("fill-b");
+        second.last_qty = Quantity::from("1.25");
+        let plan = state
+            .plan_order(
+                &source,
+                &[report, second],
+                &instrument,
+                &emitter,
+                UnixNanos::from(9),
+            )
+            .unwrap()
+            .unwrap();
+        state.apply_plans(vec![plan], &emitter).unwrap();
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Filled(event)) if event.trade_id == TradeId::from("fill-b")
+        ));
+        assert!(output.try_recv().is_err());
+        assert_eq!(state.positions[&instrument.id], Decimal::TWO);
+    }
+
+    #[rstest]
+    fn a_complete_fill_message_closes_the_order_and_opens_an_unlisted_market() {
+        let (instrument, _, report, mut state, mut message) = resting(OrderSide::Sell, true);
+        let (emitter, mut output) = emitter();
+        state.positions.clear();
+        message["count_fp"] = "2.00".into();
+        assert!(
+            state
+                .apply_fill_message(&message, &instrument, &emitter)
+                .unwrap()
+        );
+        output.try_recv().unwrap();
+        assert_eq!(state.positions[&instrument.id], -Decimal::TWO);
+        assert!(
+            state.orders[&report.client_order_id.unwrap()]
+                .order
+                .is_closed()
+        );
+    }
+
+    #[rstest]
+    #[case::unproved("unproved")]
+    #[case::unknown_order("unknown")]
+    #[case::too_many("count")]
+    #[case::other_side("side")]
+    #[case::no_fee("fee")]
+    #[case::other_venue_order("venue")]
+    fn a_doubtful_fill_message_is_left_to_rest(#[case] doubt: &str) {
+        let (instrument, source, report, mut state, mut message) = resting(OrderSide::Sell, true);
+        let (emitter, mut output) = emitter();
+        match doubt {
+            "unproved" => state.rebase(),
+            "unknown" => {
+                message["order_id"] = "order-z".into();
+                message["client_order_id"] = "client-z".into();
+            }
+            "count" => message["count_fp"] = "2.01".into(),
+            "side" => {
+                message["book_side"] = "bid".into();
+                message["outcome_side"] = "yes".into();
+            }
+            "fee" => {
+                message.as_object_mut().unwrap().remove("fee_cost");
+            }
+            _ => message["order_id"] = "order-z".into(),
+        }
+        assert!(
+            !state
+                .apply_fill_message(&message, &instrument, &emitter)
+                .unwrap_or(false)
+        );
+        assert!(output.try_recv().is_err());
+        let plan = state
+            .plan_order(
+                &source,
+                &[report],
+                &instrument,
+                &emitter,
+                UnixNanos::from(9),
+            )
+            .unwrap()
+            .unwrap();
+        state.apply_plans(vec![plan], &emitter).unwrap();
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Filled(_))
+        ));
+        assert_eq!(state.positions[&instrument.id], Decimal::new(-75, 2));
     }
 
     #[rstest]

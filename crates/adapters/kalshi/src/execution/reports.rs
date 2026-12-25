@@ -28,6 +28,7 @@ use nautilus_model::{
     types::{Currency, Money, Quantity},
 };
 use rust_decimal::Decimal;
+use serde::Deserialize;
 
 use super::timestamp;
 use crate::{
@@ -315,6 +316,71 @@ pub fn fill(
     );
 
     Ok(report)
+}
+
+/// A private `fill` notification: the terms the venue sends the moment an order trades.
+#[derive(Debug, Deserialize)]
+struct FillMessage {
+    trade_id: String,
+    order_id: String,
+    market_ticker: String,
+    book_side: BookSide,
+    outcome_side: OutcomeSide,
+    count_fp: FixedPoint,
+    yes_price_dollars: FixedPoint,
+    fee_cost: FixedPoint,
+    is_taker: bool,
+    ts_ms: u64,
+}
+
+/// Builds a fill report from a private `fill` notification.
+///
+/// # Errors
+///
+/// Returns an error if a term is missing or invalid, or the instrument is another one. REST recovery then reports
+/// the fill.
+pub(super) fn fill_message(
+    value: &serde_json::Value,
+    instrument: &BinaryOption,
+    account_id: AccountId,
+    client_order_id: ClientOrderId,
+    ts_init: UnixNanos,
+) -> anyhow::Result<FillReport> {
+    let value = FillMessage::deserialize(value).context("private fill notification is partial")?;
+    anyhow::ensure!(
+        parse_instrument_id(&value.market_ticker)? == instrument.id,
+        "fill notification instrument mismatch"
+    );
+    anyhow::ensure!(
+        value.count_fp.0 > Decimal::ZERO && value.fee_cost.0 >= Decimal::ZERO,
+        "fill notification count or fee is invalid"
+    );
+    let ts_event = value
+        .ts_ms
+        .checked_mul(1_000_000)
+        .map(UnixNanos::from)
+        .context("fill notification timestamp overflow")?;
+
+    Ok(FillReport::new(
+        account_id,
+        instrument.id,
+        VenueOrderId::new_checked(&value.order_id)?,
+        TradeId::new_checked(&value.trade_id)?,
+        direction(value.book_side, value.outcome_side)?,
+        size(value.count_fp, instrument.size_precision)?,
+        price(value.yes_price_dollars, instrument.price_precision)?,
+        Money::from_decimal_exact(value.fee_cost.0, Currency::USD())?,
+        if value.is_taker {
+            LiquiditySide::Taker
+        } else {
+            LiquiditySide::Maker
+        },
+        Some(client_order_id),
+        None,
+        ts_event,
+        ts_init,
+        None,
+    ))
 }
 
 pub(super) fn position(

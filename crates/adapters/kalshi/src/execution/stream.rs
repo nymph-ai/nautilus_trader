@@ -59,6 +59,17 @@ use crate::{
     },
 };
 
+/// Set to 1, an owned fill is applied from its private notification at once. Unset, it waits for the recovery pass
+/// the notification starts, which takes seconds when REST lags. That pass runs and proves the account either way.
+const STREAM_FILLS_ENV: &str = "NAUTILUS_KALSHI_STREAM_FILLS";
+
+fn stream_fills() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var(STREAM_FILLS_ENV).is_ok_and(|value| value == "1")
+    });
+    *ON
+}
+
 /// Seconds between REST passes that nothing asked for, once the account is proved and the stream has run for
 /// [`IDLE_RECOVERY_WARMUP`]. Unset, every tick starts one. A notice, a refresh or a reconnect still starts one at
 /// once; this only bounds how long a change without a notice goes unseen.
@@ -386,6 +397,7 @@ impl PrivateStream {
         }
 
         state.epoch = Some(epoch);
+        state.prove_positions();
         state.publish_balance(&self.emitter, ts_event)?;
 
         if let Err(e) = &amendments {
@@ -472,6 +484,24 @@ impl PrivateStream {
         let _ = state.check_order_notices(orders, u64::MAX);
     }
 
+    fn apply_fill_message(&self, state: &mut PrivateState, value: &serde_json::Value) {
+        let applied = value
+            .get("market_ticker")
+            .and_then(serde_json::Value::as_str)
+            .context("private fill notification lacks market identity")
+            .and_then(crate::common::parse::parse_instrument_id)
+            .and_then(|id| match self.instrument_definition(&id) {
+                Some(definition) => state.apply_fill_message(value, &definition, &self.emitter),
+                None => Ok(false),
+            });
+
+        match applied {
+            Ok(true) => {}
+            Ok(false) => log::debug!("Kalshi fill notification waits for recovery"),
+            Err(e) => log::warn!("Kalshi fill notification waits for recovery: {e}"),
+        }
+    }
+
     async fn scope_position_notices(&self) -> anyhow::Result<()> {
         let pending: Vec<_> = self
             .state
@@ -554,6 +584,12 @@ impl PrivateStream {
         state.notice(message, recovery.is_some())?;
         if let Some(notices) = recovery {
             notices.record(message)?;
+        }
+
+        if stream_fills()
+            && let KalshiWsMessage::Fill(data) = message
+        {
+            self.apply_fill_message(&mut state, &data.msg);
         }
 
         Ok(true)
@@ -2387,8 +2423,7 @@ mod tests {
                 serde_json::from_value(definitions["definitions"]["settled"]["event"].clone())
                     .unwrap();
             let instrument =
-                crate::http::parse::parse_instrument(&market, &event, UnixNanos::from(1))
-                    .unwrap();
+                crate::http::parse::parse_instrument(&market, &event, UnixNanos::from(1)).unwrap();
             let id = instrument.id;
             let settled_at = timestamp(&market.settlement_ts).unwrap();
             let market_reply = serde_json::json!({"market": market_json});
@@ -2423,7 +2458,8 @@ mod tests {
 
             let http = tokio::spawn(server); // tokio-import-ok
 
-            let sockets = tokio::spawn(async move { // tokio-import-ok
+            let sockets = tokio::spawn(async move {
+                // tokio-import-ok
                 loop {
                     let (socket, _) = websocket.accept().await.unwrap();
                     let mut ws_client = tokio_tungstenite::accept_async(socket).await.unwrap();
