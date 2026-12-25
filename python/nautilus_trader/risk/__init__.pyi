@@ -10,6 +10,7 @@ __all__ = [
     "FixedRiskSizer",
     "PositionSizer",
     "RiskEngineConfig",
+    "set_trading_state",
 ]
 
 @typing.final
@@ -72,3 +73,5 @@ class RiskEngineConfig:
         signed_binary_venues: typing.Sequence[model.Venue] | None = None,
         debug: bool | None = None,
     ) -> RiskEngineConfig: ...
+
+def set_trading_state(state: model.TradingState) -> None: ...

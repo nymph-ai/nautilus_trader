@@ -34,7 +34,10 @@ use nautilus_common::{
         system::trading::TradingStateChanged,
     },
     msgbus,
-    msgbus::{MessagingSwitchboard, TypedHandler, TypedIntoHandler, get_message_bus},
+    msgbus::{
+        MessagingSwitchboard, ShareableMessageHandler, TypedHandler, TypedIntoHandler,
+        get_message_bus,
+    },
     runner::{TradingCommandMessage, try_get_trading_cmd_sender},
     throttler::Throttler,
 };
@@ -171,6 +174,19 @@ impl RiskEngine {
             TypedIntoHandler::from(move |event: OrderEventAny| {
                 if let Some(rc) = weak_process.upgrade() {
                     rc.borrow_mut().process(event);
+                }
+            }),
+        );
+
+        let weak_trading_state = weak.clone();
+        msgbus::register_any(
+            MessagingSwitchboard::risk_engine_set_trading_state(),
+            ShareableMessageHandler::from_typed(move |state: &TradingState| {
+                if let Some(rc) = weak_trading_state.upgrade() {
+                    let mut engine = rc.borrow_mut();
+                    if engine.trading_state != *state {
+                        engine.set_trading_state(*state);
+                    }
                 }
             }),
         );

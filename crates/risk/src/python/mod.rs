@@ -18,7 +18,35 @@
 pub mod config;
 pub mod sizing;
 
+use nautilus_common::msgbus::{self, MessagingSwitchboard};
+use nautilus_core::python::to_pyruntime_err;
+use nautilus_model::enums::TradingState;
 use pyo3::prelude::*;
+
+/// Sets the trading state of the risk engine running on this thread.
+///
+/// Call it from an actor or strategy, or from the thread that runs the engine. A state the
+/// engine is already in changes nothing.
+///
+/// # Errors
+///
+/// Returns an error if no risk engine runs on this thread.
+#[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.risk")]
+#[pyfunction]
+#[pyo3(name = "set_trading_state")]
+fn py_set_trading_state(state: TradingState) -> PyResult<()> {
+    let endpoint = MessagingSwitchboard::risk_engine_set_trading_state();
+    let registered = msgbus::get_message_bus()
+        .borrow_mut()
+        .get_endpoint(endpoint)
+        .is_some();
+    if !registered {
+        return Err(to_pyruntime_err("No risk engine runs on this thread"));
+    }
+
+    msgbus::send_any_value(endpoint, &state);
+    Ok(())
+}
 
 /// Exposed through `nautilus_trader.risk`.
 ///
@@ -30,5 +58,6 @@ pub fn risk(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::engine::config::RiskEngineConfig>()?;
     m.add_class::<crate::python::sizing::PositionSizer>()?;
     m.add_class::<crate::python::sizing::FixedRiskSizer>()?;
+    m.add_function(wrap_pyfunction!(py_set_trading_state, m)?)?;
     Ok(())
 }

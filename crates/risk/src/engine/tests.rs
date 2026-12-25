@@ -248,3 +248,16 @@ fn test_submit_orders_reject_invalid_notional_limit(mut engine: RiskEngine) {
         );
     }
 }
+
+#[rstest]
+fn test_trading_state_endpoint_sets_state(engine: RiskEngine) {
+    let engine = Rc::new(RefCell::new(engine));
+    RiskEngine::register_msgbus_handlers(&engine);
+    let endpoint = MessagingSwitchboard::risk_engine_set_trading_state();
+
+    msgbus::send_any_value(endpoint, &TradingState::Reducing);
+    assert_eq!(engine.borrow().trading_state(), TradingState::Reducing);
+
+    msgbus::send_any_value(endpoint, &TradingState::Active);
+    assert_eq!(engine.borrow().trading_state(), TradingState::Active);
+}
