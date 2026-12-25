@@ -812,19 +812,37 @@ impl PrivateStream {
                     && timestamp(&market.settlement_ts)? == ts_event,
                 "final close lacks authoritative settlement metadata"
             );
-            let state = self
-                .state
-                .lock()
-                .expect("private state lock is not poisoned");
-            anyhow::ensure!(
-                state.positions.get(&id).is_some_and(Decimal::is_zero),
-                "final close lacks authoritative flat exposure"
-            );
+            let net = {
+                let state = self
+                    .state
+                    .lock()
+                    .expect("private state lock is not poisoned");
+
+                match state.positions.get(&id) {
+                    Some(net) if net.is_zero() => Some(None),
+                    // An order that never filled leaves no position to cache, and none at the venue
+                    None if !state.has_market_notice(id)
+                        && !snapshot
+                            .fills
+                            .iter()
+                            .any(|fill| fill.ticker == id.symbol.as_str()) =>
+                    {
+                        Some(Some(Decimal::ZERO))
+                    }
+                    _ => None,
+                }
+            };
+
+            // One market still waiting for its evidence must not stop the recovery of the others
+            let Some(net) = net else {
+                log::debug!("Final close of {id} waits for authoritative flat exposure");
+                continue;
+            };
             settlements.push(Settlement {
                 instrument_id: id,
                 value,
                 ts_event,
-                net: None,
+                net,
             });
         }
 
