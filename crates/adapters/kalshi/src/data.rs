@@ -717,7 +717,7 @@ impl DataClient for KalshiDataClient {
         );
         execute_instrument_subscriptions(&command.instrument_ids, |id| {
             anyhow::ensure!(
-                self.instruments.contains(&id),
+                self.is_selected(id),
                 "instrument is not a selected bootstrap market"
             );
             self.books.subscribe(id, self.ws_client.as_ref())

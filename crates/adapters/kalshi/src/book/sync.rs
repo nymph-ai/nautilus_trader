@@ -14,7 +14,7 @@
 // -------------------------------------------------------------------------------------------------
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -50,7 +50,10 @@ use crate::{
     websocket::{
         client::{KalshiWebSocketClient, KalshiWsEvent},
         error::KalshiWsError,
-        messages::{KalshiChannel, KalshiDataMessage, KalshiSubscription, KalshiWsMessage},
+        messages::{
+            KalshiChannel, KalshiDataMessage, KalshiSubscription, KalshiUpdateAction,
+            KalshiWsMessage,
+        },
     },
 };
 
@@ -89,8 +92,9 @@ impl BookSyncTracker {
 
     /// Adds one local subscription reference.
     ///
-    /// The first reference records WebSocket intent when `ws_client` is present. Later references
-    /// only increase demand.
+    /// The first reference records WebSocket intent when `ws_client` is present. The first reference
+    /// to a market outside the tracker's own adds it to that stream. Later references only increase
+    /// demand.
     ///
     /// # Errors
     ///
@@ -103,11 +107,36 @@ impl BookSyncTracker {
     ) -> anyhow::Result<()> {
         let mut state = self.state.lock().expect("book state lock is not poisoned");
         let first = state.books.is_empty();
-        if first && let Some(ws_client) = ws_client {
-            ws_client.subscribe(self.subscription.clone())?;
+        let ticker = id.symbol.to_string();
+        let added =
+            !self.subscription.market_tickers.contains(&ticker) && !state.added.contains(&ticker);
+
+        if let Some(ws_client) = ws_client {
+            if first {
+                ws_client.subscribe(self.subscription.clone())?;
+            }
+
+            if added
+                && let Err(e) = ws_client.update_subscription(
+                    &self.subscription,
+                    KalshiUpdateAction::AddMarkets,
+                    vec![ticker.clone()],
+                )
+            {
+                if first && let Err(e) = ws_client.unsubscribe(&self.subscription) {
+                    log::warn!("Kalshi subscription rollback notification failed: {e}");
+                }
+
+                return Err(e);
+            }
         }
 
-        let initial = state.sid.is_none();
+        if added {
+            state.added.insert(ticker);
+        }
+
+        // Kalshi sends an added market's snapshot unasked; one that does not come is requested
+        let initial = state.sid.is_none() || added;
 
         let book = state.books.entry(id).or_insert_with(|| {
             let mut book = Book::new(time::Instant::now());
@@ -135,10 +164,22 @@ impl BookSyncTracker {
             }
         }
 
-        if state.books.is_empty()
-            && let Some(ws_client) = ws_client
-        {
-            ws_client.unsubscribe(&self.subscription)?;
+        if state.books.is_empty() {
+            state.added.clear();
+            if let Some(ws_client) = ws_client {
+                ws_client.unsubscribe(&self.subscription)?;
+            }
+        } else if !state.books.contains_key(&id) {
+            let ticker = id.symbol.to_string();
+            if state.added.remove(&ticker)
+                && let Some(ws_client) = ws_client
+            {
+                ws_client.update_subscription(
+                    &self.subscription,
+                    KalshiUpdateAction::DeleteMarkets,
+                    vec![ticker],
+                )?;
+            }
         }
 
         Ok(())
@@ -153,6 +194,14 @@ impl BookSyncTracker {
         let mut state = self.state.lock().expect("book state lock is not poisoned");
         if !state.books.is_empty() {
             ws_client.subscribe(self.subscription.clone())?;
+
+            if !state.added.is_empty() {
+                ws_client.update_subscription(
+                    &self.subscription,
+                    KalshiUpdateAction::AddMarkets,
+                    state.added.iter().cloned().collect(),
+                )?;
+            }
         }
 
         state.running = true;
@@ -166,6 +215,7 @@ impl BookSyncTracker {
         state.sid = None;
         if reset {
             state.books.clear();
+            state.added.clear();
         }
 
         for book in state.books.values_mut() {
@@ -521,6 +571,7 @@ struct State {
     sid: Option<u64>,
     next_attempt: u64,
     books: BTreeMap<InstrumentId, Book>,
+    added: BTreeSet<String>,
 }
 
 impl State {

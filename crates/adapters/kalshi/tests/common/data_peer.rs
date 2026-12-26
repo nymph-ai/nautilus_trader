@@ -271,7 +271,7 @@ impl Peer {
                                         let sid = next_sid;
                                         next_sid += 1;
                                         subscriptions.insert(format!("{channel}:{ticker}"), sid);
-                                        if matches!(channel, "ticker" | "trade") {
+                                        if matches!(channel, "ticker" | "trade" | "orderbook_delta") {
                                             filters.insert(sid, (channel.to_owned(), tickers));
                                         }
                                         serde_json::json!({"type":"subscribed", "id":command["id"], "msg":{"channel":channel,"sid":sid}})
@@ -286,7 +286,7 @@ impl Peer {
                                 }
                                 "update_subscription" if command["params"]["action"] != "get_snapshot" => {
                                     let sid = command["params"]["sid"].as_u64().unwrap();
-                                    let (_, markets) = filters.get_mut(&sid).unwrap();
+                                    let (channel, markets) = filters.get_mut(&sid).unwrap();
                                     let tickers = tickers(&command);
                                     if command["params"]["action"] == "add_markets" {
                                         markets.extend(tickers);
@@ -295,7 +295,13 @@ impl Peer {
                                     }
                                     markets.sort();
                                     markets.dedup();
-                                    serde_json::json!({"type":"ok","id":command["id"],"sid":sid,"msg":{"market_tickers":markets}})
+                                    let mut response = serde_json::json!({"type":"ok","id":command["id"],"sid":sid,"msg":{"market_tickers":markets}});
+                                    if channel == "orderbook_delta" {
+                                        let seq = sequences.entry(sid).or_default();
+                                        *seq += 1;
+                                        response["seq"] = (*seq).into();
+                                    }
+                                    response
                                 }
                                 "update_subscription" => {
                                     let sid = command["params"]["sid"].as_u64().unwrap();
@@ -331,8 +337,10 @@ impl Peer {
                                 break;
                             }
 
-                            if command["cmd"] == "subscribe" && command["params"]["channels"][0] == "orderbook_delta" {
-                                let sid = response["msg"]["sid"].as_u64().unwrap();
+                            let opened = command["cmd"] == "subscribe" && command["params"]["channels"][0] == "orderbook_delta";
+                            let widened = command["params"]["action"] == "add_markets" && !response["seq"].is_null();
+                            if opened || widened {
+                                let sid = response["sid"].as_u64().or(response["msg"]["sid"].as_u64()).unwrap();
                                 let fixture: Value =
                                     serde_json::from_str(include_str!("../../test_data/books.json")).unwrap();
                                 for ticker in command["params"]["market_tickers"].as_array().unwrap() {

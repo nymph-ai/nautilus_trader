@@ -649,6 +649,31 @@ fn quotes(id: InstrumentId) -> SubscribeQuotes {
     )
 }
 
+fn books(id: InstrumentId) -> SubscribeBookDeltas {
+    SubscribeBookDeltas::new(
+        id,
+        BookType::L2_MBP,
+        Some(*KALSHI_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::from(1),
+        None,
+        true,
+        None,
+        None,
+    )
+}
+
+/// The market of the next book snapshot.
+async fn snapshot(events: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>) -> InstrumentId {
+    loop {
+        if let DataEvent::Data(Data::BookDeltas(batch)) = events.recv().await.unwrap() {
+            assert!(RecordFlag::F_SNAPSHOT.matches(batch.flags));
+            return batch.instrument_id;
+        }
+    }
+}
+
 fn trades(id: InstrumentId) -> SubscribeTrades {
     SubscribeTrades::new(
         id,
@@ -1794,6 +1819,91 @@ async fn instrument_subscription_admits_a_market_to_the_running_session() {
         client.connect().await.unwrap();
         assert_eq!(definition(&mut events).await.id, first);
         assert_eq!(definition(&mut events).await.id, second);
+        client.disconnect().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_admitted_market_streams_its_book_beside_the_others_and_after_a_reconnect() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut peer = Peer::new().await;
+        let (first, second) = (ids()[0], ids()[1]);
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut client = KalshiDataClient::new(
+            *KALSHI_CLIENT_ID,
+            peer.config.clone(),
+            vec![first],
+            sender.into(),
+        )
+        .unwrap();
+        client.subscribe_book_deltas(books(first)).unwrap();
+        client.connect().await.unwrap();
+        assert_eq!(
+            peer.command().await["params"]["channels"][0],
+            "market_lifecycle_v2"
+        );
+        assert_eq!(
+            peer.command().await["params"]["market_tickers"],
+            serde_json::json!([first.symbol.as_str()])
+        );
+        assert_eq!(snapshot(&mut events).await, first);
+
+        assert!(client.subscribe_book_deltas(books(second)).is_err());
+        client.subscribe_instrument(admission(second)).unwrap();
+        assert_eq!(definition(&mut events).await.id, second);
+        client.subscribe_book_deltas(books(second)).unwrap();
+        let command = peer.command().await;
+        assert_eq!(command["cmd"], "update_subscription");
+        assert_eq!(command["params"]["action"], "add_markets");
+        assert_eq!(
+            command["params"]["market_tickers"],
+            serde_json::json!([second.symbol.as_str()])
+        );
+        assert_eq!(snapshot(&mut events).await, second);
+
+        // A second reference asks for nothing more, and the last one leaves the other book open
+        client.subscribe_book_deltas(books(second)).unwrap();
+        for _ in 0..2 {
+            client
+                .unsubscribe_book_deltas(&UnsubscribeBookDeltas::new(
+                    second,
+                    Some(*KALSHI_CLIENT_ID),
+                    None,
+                    UUID4::new(),
+                    UnixNanos::from(5),
+                    None,
+                    None,
+                ))
+                .unwrap();
+        }
+        let command = peer.command().await;
+        assert_eq!(command["params"]["action"], "delete_markets");
+        assert_eq!(
+            command["params"]["market_tickers"],
+            serde_json::json!([second.symbol.as_str()])
+        );
+
+        client.subscribe_book_deltas(books(second)).unwrap();
+        assert_eq!(peer.command().await["params"]["action"], "add_markets");
+        assert_eq!(snapshot(&mut events).await, second);
+        assert!(peer.commands.try_recv().is_err());
+
+        // A dropped connection and a new one both bring back the two books
+        peer.actions.send(("close".into(), Value::Null)).unwrap();
+        let mut restored = [snapshot(&mut events).await, snapshot(&mut events).await];
+        restored.sort();
+        let mut both = [first, second];
+        both.sort();
+        assert_eq!(restored, both);
+
+        client.disconnect().await.unwrap();
+        while events.try_recv().is_ok() {}
+        client.connect().await.unwrap();
+        let mut restored = [snapshot(&mut events).await, snapshot(&mut events).await];
+        restored.sort();
+        assert_eq!(restored, both);
         client.disconnect().await.unwrap();
     })
     .await
