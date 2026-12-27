@@ -2483,9 +2483,57 @@ fn test_apply_deltas_snapshot_rebuild_with_earlier_sequence_warns_once() {
     );
     assert_eq!(book.bids(None).count(), 1);
     assert_eq!(book.best_bid_price().unwrap(), Price::from("98.00"));
-    assert_eq!(book.sequence, 50);
+    assert_eq!(book.sequence, 20);
     assert_eq!(book.ts_last, UnixNanos::from(2000));
     assert_eq!(book.update_count, 3);
+}
+
+#[rstest]
+fn test_apply_deltas_after_snapshot_with_restarted_sequence_does_not_warn() {
+    let _guard = start_book_warn_capture();
+
+    let instrument_id = InstrumentId::from("SNAPRESTART.TEST");
+    let ts = UnixNanos::from(2000);
+    let level = |action, price: &str, size: &str, flags: u8, sequence| {
+        OrderBookDelta::new(
+            instrument_id,
+            action,
+            BookOrder::new(OrderSide::Buy, Price::from(price), Quantity::from(size), 0),
+            flags | RecordFlag::F_LAST as u8,
+            sequence,
+            ts,
+            ts,
+        )
+    };
+
+    // A venue numbers each connection from the start: the first one reached 344,808
+    let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
+    book.apply_delta(&level(BookAction::Add, "99.00", "100", 0, 344_808))
+        .unwrap();
+    let snapshot = OrderBookDeltas::new(
+        instrument_id,
+        vec![
+            OrderBookDelta::clear(instrument_id, 1, ts, ts),
+            level(BookAction::Add, "98.00", "50", RecordFlag::F_SNAPSHOT as u8, 1),
+        ],
+    );
+    book.apply_deltas(&snapshot).unwrap();
+    BOOK_WARN_CAPTURE.take_for(instrument_id);
+
+    for (sequence, size) in [(2, "40"), (3, "30")] {
+        book.apply_delta(&level(BookAction::Update, "98.00", size, 0, sequence))
+            .unwrap();
+    }
+
+    assert_eq!(BOOK_WARN_CAPTURE.take_for(instrument_id), Vec::<String>::new());
+    assert_eq!(book.sequence, 3);
+    assert_eq!(book.bids(None).count(), 1);
+    assert_eq!(book.best_bid_size().unwrap(), Quantity::from("30"));
+
+    // An update out of order within the new stream is still reported
+    book.apply_delta(&level(BookAction::Update, "98.00", "20", 0, 2))
+        .unwrap();
+    assert_eq!(BOOK_WARN_CAPTURE.take_for(instrument_id).len(), 1);
 }
 
 #[rstest]

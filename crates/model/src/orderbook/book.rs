@@ -220,10 +220,9 @@ impl OrderBook {
         self.asks.clear();
         self.increment(sequence, ts_event, flags);
 
-        // Check the clear against the old high-water before using its sequence as the new one
-        if !RecordFlag::F_SNAPSHOT.matches(flags) {
-            self.sequence = sequence;
-        }
+        // Check the clear against the old high-water before using its sequence as the new one. A
+        // snapshot after a reconnect starts a new stream, whose numbers may begin again below it.
+        self.sequence = sequence;
     }
 
     /// Removes overlapped bid/ask levels when the book is strictly crossed (best bid > best ask)
