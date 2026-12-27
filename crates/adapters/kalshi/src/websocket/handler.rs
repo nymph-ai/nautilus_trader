@@ -727,12 +727,25 @@ impl KalshiWsHandler {
                 return false;
             };
 
-            let mut confirmed = msg.market_tickers.clone();
-            confirmed.sort();
-            if confirmed != updated {
+            // Kalshi takes a determined market out of the subscription without saying so, and the
+            // reply lists what is left. What it no longer streams is no reason to refuse the reply:
+            // the command would wait for its timeout, and every later change of this topic with it.
+            let confirmed = &msg.market_tickers;
+            let applied = match action {
+                KalshiUpdateAction::AddMarkets => {
+                    market_tickers.iter().all(|market| confirmed.contains(market))
+                }
+                _ => !market_tickers
+                    .iter()
+                    .any(|market| confirmed.contains(market)),
+            };
+
+            if !applied || !confirmed.iter().all(|market| updated.contains(market)) {
                 return false;
             }
 
+            // The markets asked for, not those confirmed: a determined one still wanted would be
+            // added again at every reconcile.
             active.args.market_tickers = updated;
         }
 
@@ -947,7 +960,7 @@ mod tests {
     use tokio_tungstenite::{accept_async, tungstenite::Message};
     use tokio_util::sync::CancellationToken;
 
-    use super::{HandlerCommand, KalshiWsHandler};
+    use super::{ActiveSubscription, HandlerCommand, KalshiWsHandler};
     use crate::{
         config::KalshiDataClientConfig,
         websocket::{
@@ -957,7 +970,7 @@ mod tests {
             },
             messages::{
                 KalshiChannel, KalshiDataMessage, KalshiOperation, KalshiSubscription,
-                KalshiUpdated, KalshiWsMessage,
+                KalshiUpdateAction, KalshiUpdated, KalshiWsMessage,
             },
         },
     };
@@ -1279,6 +1292,87 @@ mod tests {
         assert_eq!(handler.sequences.get(&7), Some(&6));
         ws_client.disconnect().await;
         peer.await.unwrap();
+    }
+
+    #[rstest]
+    #[case::delete_after_determination(false, &["MARKET-D"], &["MARKET-A"], true)]
+    #[case::add_after_determination(true, &["MARKET-B"], &["MARKET-B", "MARKET-A"], true)]
+    #[case::delete_not_applied(false, &["MARKET-D"], &["MARKET-A", "MARKET-D"], false)]
+    #[case::add_not_applied(true, &["MARKET-B"], &["MARKET-A"], false)]
+    #[case::unknown_market(true, &["MARKET-B"], &["MARKET-A", "MARKET-B", "MARKET-X"], false)]
+    #[tokio::test]
+    async fn update_is_acknowledged_without_the_markets_kalshi_determined(
+        #[case] add: bool,
+        #[case] changed: &[&str],
+        #[case] confirmed: &[&str],
+        #[case] accepted: bool,
+    ) {
+        time::timeout(Duration::from_secs(5), async {
+            let (listener, config) = peer_config().await;
+            let peer = task::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws_client = accept_async(stream).await.unwrap();
+                while let Some(Ok(message)) = ws_client.next().await {
+                    if message.is_close() {
+                        break;
+                    }
+                }
+            });
+
+            let (shared, _events) = shared(config.clone());
+            let (ws_client, receiver) = reconnected_transport(&config, 0).await;
+            ws_client.set_auth_tracker(shared.auth.clone(), false);
+            shared.auth.succeed();
+            let mut handler = KalshiWsHandler::new(
+                shared,
+                Arc::clone(&ws_client),
+                receiver,
+                CancellationToken::new(),
+            );
+
+            // MARKET-D and MARKET-E were determined: Kalshi streams neither any more.
+            let args = KalshiSubscription {
+                channel: KalshiChannel::OrderbookDelta,
+                market_tickers: vec!["MARKET-A".into(), "MARKET-D".into(), "MARKET-E".into()],
+            };
+            let topic = "books".to_string();
+            handler.active.insert(
+                topic.clone(),
+                ActiveSubscription {
+                    sid: 7,
+                    args: args.clone(),
+                },
+            );
+            let operation = KalshiOperation::UpdateSubscription {
+                sid: 7,
+                market_tickers: changed.iter().map(ToString::to_string).collect(),
+                action: if add {
+                    KalshiUpdateAction::AddMarkets
+                } else {
+                    KalshiUpdateAction::DeleteMarkets
+                },
+                send_initial_snapshot: None,
+            };
+            assert!(handler.send(topic.clone(), operation, Some(args)).await);
+
+            let reply = KalshiUpdated {
+                market_tickers: confirmed.iter().map(ToString::to_string).collect(),
+            };
+            assert_eq!(handler.acknowledge_update(&1, &7, &Some(reply)), accepted);
+            assert_eq!(handler.pending.is_empty(), accepted);
+
+            let wanted: &[&str] = match (accepted, add) {
+                (false, _) => &["MARKET-A", "MARKET-D", "MARKET-E"],
+                (true, true) => &["MARKET-A", "MARKET-B", "MARKET-D", "MARKET-E"],
+                (true, false) => &["MARKET-A", "MARKET-E"],
+            };
+            assert_eq!(handler.active[&topic].args.market_tickers, wanted);
+
+            ws_client.disconnect().await;
+            peer.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[rstest]
