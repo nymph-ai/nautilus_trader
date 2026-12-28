@@ -4240,6 +4240,41 @@ mod tests {
     }
 
     #[rstest]
+    fn only_a_skipped_notice_starts_a_recovery() {
+        let mut recovery = SessionRecovery::default();
+        let mut classify = |seq, wrap: fn(KalshiDataMessage) -> KalshiWsMessage| {
+            recovery.classify(&KalshiWsEvent::Message {
+                generation: 0,
+                message: wrap(KalshiDataMessage {
+                    id: None,
+                    sid: 11,
+                    seq: Some(seq),
+                    sending_ts_ms: None,
+                    msg: serde_json::json!({}),
+                }),
+            })
+        };
+
+        assert!(matches!(
+            classify(1, KalshiWsMessage::MarketLifecycleV2),
+            RecoveryAction::Recover
+        ));
+
+        for (seq, wrap) in [
+            (2, KalshiWsMessage::MilestoneUpdated as fn(_) -> _),
+            (3, KalshiWsMessage::EventFinalized),
+            (4, KalshiWsMessage::MarketLifecycleV2),
+        ] {
+            assert!(matches!(classify(seq, wrap), RecoveryAction::Dispatch));
+        }
+
+        assert!(matches!(
+            classify(6, KalshiWsMessage::MarketLifecycleV2),
+            RecoveryAction::Recover
+        ));
+    }
+
+    #[rstest]
     fn a_new_market_does_not_wait_for_a_recovery_scan() {
         let [first, second, new] =
             ["MARKET-A", "MARKET-B", "MARKET-C"].map(|s| parse_instrument_id(s).unwrap());

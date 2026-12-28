@@ -175,6 +175,8 @@ pub enum KalshiWsMessage {
     MarketLifecycleV2(KalshiDataMessage),
     EventLifecycle(KalshiDataMessage),
     EventFeeUpdate(KalshiDataMessage),
+    EventFinalized(KalshiDataMessage),
+    MilestoneUpdated(KalshiDataMessage),
     UserOrder(KalshiDataMessage),
     MultivariateMarketLifecycle(KalshiDataMessage),
     OrderGroupUpdates(KalshiDataMessage),
@@ -250,7 +252,9 @@ impl KalshiWsMessage {
             Self::MarketPosition(data) => Some((KalshiChannel::MarketPositions, data)),
             Self::MarketLifecycleV2(data)
             | Self::EventLifecycle(data)
-            | Self::EventFeeUpdate(data) => Some((KalshiChannel::MarketLifecycleV2, data)),
+            | Self::EventFeeUpdate(data)
+            | Self::EventFinalized(data)
+            | Self::MilestoneUpdated(data) => Some((KalshiChannel::MarketLifecycleV2, data)),
             Self::UserOrder(data) => Some((KalshiChannel::UserOrders, data)),
             Self::MultivariateMarketLifecycle(data) => {
                 Some((KalshiChannel::MultivariateMarketLifecycle, data))
@@ -287,6 +291,23 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case("market_lifecycle_v2")]
+    #[case("event_lifecycle")]
+    #[case("event_fee_update")]
+    #[case("event_finalized")]
+    #[case("milestone_updated")]
+    fn every_lifecycle_frame_takes_its_place_in_the_sequence(#[case] kind: &str) {
+        let message: KalshiWsMessage = serde_json::from_value(serde_json::json!({
+            "type": kind, "sid": 1, "seq": 13, "msg": {},
+        }))
+        .unwrap();
+
+        let (channel, data) = message.data().unwrap();
+        assert_eq!(channel, KalshiChannel::MarketLifecycleV2);
+        assert_eq!(data.seq, Some(13));
+    }
 
     #[rstest]
     #[case(KalshiChannel::MultivariateMarketLifecycle)]
