@@ -1218,6 +1218,7 @@ impl Session {
                     if startup.is_some() {
                         self.refresh(&self.instruments, cancellation).await?;
                     } else {
+                        log::info!("Rereading {} Kalshi markets", scheduler.instruments.len());
                         scheduler.recover();
                     }
 
@@ -1548,6 +1549,9 @@ impl SessionRecovery {
                 }
 
                 gap = seq != previous + 1;
+                if gap {
+                    log::warn!("Kalshi market notices skipped from {previous} to {seq}");
+                }
             }
 
             self.sequence = Some((sid, seq));
@@ -1594,6 +1598,7 @@ struct ReadOutcome {
 #[derive(Default)]
 struct MarketRefresh {
     in_flight: Option<u64>,
+    awaiting_first_read: bool,
     pending_refresh: bool,
     retry_step: usize,
     retry_at: Option<time::Instant>,
@@ -1650,6 +1655,7 @@ impl RefreshScheduler {
             id,
             MarketRefresh {
                 verification_epoch: self.epoch,
+                awaiting_first_read: true,
                 ..Default::default()
             },
         );
@@ -1797,6 +1803,11 @@ impl RefreshScheduler {
 
         let completed_epoch = entry.in_flight.take().expect("active read");
         entry.read_epoch = completed_epoch;
+        if entry.awaiting_first_read {
+            // A recovery begun meanwhile discards this read: repeat it now, not after the whole scan
+            entry.awaiting_first_read = completed_epoch < self.recovery_epoch;
+            entry.pending_refresh |= entry.awaiting_first_read;
+        }
         entry.retry_step = 0;
         entry.retry_at = None;
         if finalized {
@@ -4226,6 +4237,30 @@ mod tests {
 
         assert!(scheduler.on_read_success(first, false));
         assert!(!scheduler.scan_in_progress());
+    }
+
+    #[rstest]
+    fn a_new_market_does_not_wait_for_a_recovery_scan() {
+        let [first, second, new] =
+            ["MARKET-A", "MARKET-B", "MARKET-C"].map(|s| parse_instrument_id(s).unwrap());
+        let mut scheduler = RefreshScheduler::new(&[first, second]);
+
+        scheduler.admit(new);
+        assert_eq!(scheduler.drain_launches(), vec![(new, 1)]);
+        scheduler.recover();
+        assert_eq!(scheduler.drain_launches(), vec![(first, 2)]);
+
+        assert!(!scheduler.covers_recovery(1));
+        assert!(!scheduler.on_read_success(new, false));
+        assert_eq!(scheduler.drain_launches(), vec![(new, 2)]);
+        assert!(!scheduler.on_read_success(new, false));
+        assert!(scheduler.lifecycle_ready(new));
+        assert!(scheduler.drain_launches().is_empty());
+
+        assert!(!scheduler.on_read_success(first, false));
+        assert_eq!(scheduler.drain_launches(), vec![(second, 2)]);
+        assert!(scheduler.on_read_success(second, false));
+        assert!(scheduler.drain_launches().is_empty());
     }
 
     #[rstest]
