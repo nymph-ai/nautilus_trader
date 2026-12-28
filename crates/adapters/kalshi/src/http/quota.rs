@@ -39,6 +39,13 @@ use crate::common::{
 const TOKEN_SCALE: u128 = 1_000_000_000;
 const DISCOVERY_TTL: Duration = Duration::from_secs(60);
 
+// What a request is charged before the venue's endpoint costs are known.
+const UNKNOWN_COST: u128 = 50;
+
+// Unsigned reads belong to no account, so their costs are never discovered. Kalshi lists 10 tokens a
+// read; twice that leaves room for a second client behind the same address.
+const PUBLIC_COST: u128 = 20;
+
 pub(super) const BATCH_ORDERS_PATH: &str = "/trade-api/v2/portfolio/events/orders/batched";
 
 // Kalshi caps Advanced-tier create and cancel batches at 30 orders per request,
@@ -71,6 +78,18 @@ impl KalshiQuota {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an owner for a transport that sends only unsigned public reads.
+    #[must_use]
+    pub fn public() -> Self {
+        let quota = Self::default();
+        quota
+            .meter
+            .lock()
+            .expect("quota lock is not poisoned")
+            .unknown_cost = PUBLIC_COST;
+        quota
     }
 
     pub(super) fn needs_refresh(&self) -> bool {
@@ -310,6 +329,7 @@ struct Meter<C: Clock> {
     tier: Option<ApiUsageTier>,
     override_limits: Option<AccountLimits>,
     fallback_tier: Option<ApiUsageTier>,
+    unknown_cost: u128,
     costs: Option<EndpointCosts>,
     costs_refreshed: Option<C::Instant>,
     limits_loaded: bool,
@@ -337,6 +357,7 @@ impl<C: Clock> Meter<C> {
             tier: None,
             override_limits: None,
             fallback_tier: None,
+            unknown_cost: UNKNOWN_COST,
             costs: None,
             costs_refreshed: None,
             limits_loaded: false,
@@ -542,7 +563,9 @@ impl<C: Clock> Meter<C> {
     }
 
     fn cost(&self, charge: &Charge) -> u128 {
-        let Some(costs) = &self.costs else { return 50 };
+        let Some(costs) = &self.costs else {
+            return self.unknown_cost;
+        };
         costs
             .endpoint_costs
             .iter()
@@ -688,6 +711,17 @@ mod tests {
             bucket,
             items,
         }
+    }
+
+    #[rstest]
+    #[case::account(KalshiQuota::new(), 4)]
+    #[case::public(KalshiQuota::public(), 10)]
+    fn reads_before_costs_are_known(#[case] quota: KalshiQuota, #[case] expected: usize) {
+        let mut meter = quota.meter.lock().unwrap();
+        let burst = (0..100)
+            .take_while(|_| meter.reserve(&charge(Bucket::Read, 1)).unwrap().is_none())
+            .count();
+        assert_eq!(burst, expected);
     }
 
     #[rstest]

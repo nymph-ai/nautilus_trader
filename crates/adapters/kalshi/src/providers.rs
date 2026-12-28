@@ -15,11 +15,16 @@
 
 //! Instrument provider for the Kalshi adapter.
 
-use std::{collections::HashMap, ops::Bound};
+use std::{
+    collections::HashMap,
+    ops::Bound,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use anyhow::Context;
 use nautilus_common::{
-    live::sender::EventSender,
+    live::{dst::time::Instant, sender::EventSender},
     messages::{
         DataEvent,
         data::{
@@ -34,7 +39,10 @@ use nautilus_core::{
     params::Params,
     time::AtomicTime,
 };
-use nautilus_model::instruments::{BinaryOption, InstrumentAny};
+use nautilus_model::{
+    identifiers::InstrumentId,
+    instruments::{BinaryOption, InstrumentAny},
+};
 
 use crate::{
     common::{
@@ -67,6 +75,51 @@ const STATUS_FILTERS: &[(MarketStatusFilter, &[MarketStatus])] = &[
     (MarketStatusFilter::Settled, &[MarketStatus::Finalized]),
 ];
 
+/// How long one streamed market's event or series definition serves the others that share it.
+const DEFINITION_TTL: Duration = Duration::from_secs(60);
+
+type Slot<T> = Arc<tokio::sync::Mutex<Option<(Instant, T)>>>;
+
+/// Event or series definitions read for streamed markets. Markets that ask together share one read.
+#[derive(Debug)]
+struct Definitions<T>(Mutex<HashMap<String, Slot<T>>>);
+
+impl<T: Clone> Definitions<T> {
+    fn new() -> Self {
+        Self(Mutex::new(HashMap::new()))
+    }
+
+    async fn get(
+        &self,
+        ticker: &str,
+        read: impl Future<Output = Result<T, KalshiHttpError>>,
+    ) -> anyhow::Result<T> {
+        let slot = {
+            let mut slots = self.0.lock().expect("definition lock is not poisoned");
+            slots.retain(|_, slot| {
+                Arc::strong_count(slot) > 1
+                    || slot.try_lock().is_ok_and(|held| {
+                        held.as_ref()
+                            .is_some_and(|(at, _)| at.elapsed() < DEFINITION_TTL)
+                    })
+            });
+            Arc::clone(slots.entry(ticker.to_owned()).or_default())
+        };
+        let mut held = slot.lock().await;
+
+        if let Some((at, definition)) = held.as_ref()
+            && at.elapsed() < DEFINITION_TTL
+        {
+            return Ok(definition.clone());
+        }
+
+        let at = Instant::now();
+        let definition = read.await?;
+        *held = Some((at, definition.clone()));
+        Ok(definition)
+    }
+}
+
 /// Loads current or archived definitions without serving explicit requests from a private cache.
 ///
 /// Request parameters accept the REST market filters, `exchange_index`, `historical`, and
@@ -78,6 +131,8 @@ pub struct KalshiInstrumentProvider {
     pub(crate) http: KalshiHttpClient,
     pub(crate) clock: &'static AtomicTime,
     sender: EventSender<DataEvent>,
+    events: Definitions<Event>,
+    series: Definitions<Series>,
 }
 
 impl KalshiInstrumentProvider {
@@ -91,6 +146,8 @@ impl KalshiInstrumentProvider {
             http,
             clock,
             sender,
+            events: Definitions::new(),
+            series: Definitions::new(),
         }
     }
 
@@ -302,6 +359,42 @@ impl KalshiInstrumentProvider {
         );
 
         Ok(instrument)
+    }
+
+    /// Reads a streamed market afresh. Its event and series, which the other markets of the event
+    /// share, may be up to a minute old.
+    pub(crate) async fn load_streamed(&self, id: InstrumentId) -> anyhow::Result<BinaryOption> {
+        let ticker = parse_ticker(id)?;
+        let market = Self::load_market(&self.http, &ticker).await?;
+        anyhow::ensure!(
+            market.ticker == ticker,
+            "requested market identity mismatch"
+        );
+        let query = EventQuery {
+            exclude_markets: Some(true),
+            ..Default::default()
+        };
+        let event = self
+            .events
+            .get(&market.event_ticker, async {
+                Ok(self
+                    .http
+                    .get_event(&market.event_ticker, &query)
+                    .await?
+                    .event)
+            })
+            .await?;
+        let series = self
+            .series
+            .get(&event.series_ticker, async {
+                Ok(self.http.get_series(&event.series_ticker).await?.series)
+            })
+            .await?;
+        anyhow::ensure!(
+            Selection::new(None)?.matches(&market, &event),
+            "definition does not satisfy request filters"
+        );
+        Self::parse(&market, &event, &series, self.clock.get_time_ns())
     }
 
     pub(crate) async fn load_market(

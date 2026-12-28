@@ -62,7 +62,7 @@ use crate::{
     book::{BookSyncTracker, Levels},
     common::{consts::KALSHI_VENUE, parse::parse_ticker},
     config::KalshiDataClientConfig,
-    http::{client::KalshiHttpClient, error::KalshiHttpError},
+    http::{client::KalshiHttpClient, error::KalshiHttpError, quota::KalshiQuota},
     providers::{KalshiInstrumentProvider, request_bounds},
     websocket::{
         client::{KalshiWebSocketClient, KalshiWsEvent},
@@ -222,7 +222,8 @@ impl KalshiDataClient {
             anyhow::ensure!(selected.insert(*id), "duplicate bootstrap market");
         }
 
-        let http = KalshiHttpClient::new(&config)?;
+        let http =
+            KalshiHttpClient::new_with_quota(&config, Arc::new(KalshiQuota::public()))?;
         let clock = get_atomic_clock_realtime();
         let provider = KalshiInstrumentProvider::new(http, clock, sender.clone());
 
@@ -1962,20 +1963,10 @@ async fn read_instrument(
 ) -> anyhow::Result<(BinaryOption, self::lifecycle::ReadStamp)> {
     let stamp = lifecycle.begin_read();
 
-    let request = RequestInstrument::new(
-        id,
-        None,
-        None,
-        None,
-        UUID4::new(),
-        provider.clock.get_time_ns(),
-        None,
-    );
-
     let instrument = tokio::select! {
         biased;
         () = cancellation.cancelled() => anyhow::bail!("metadata refresh canceled"),
-        result = provider.load_instrument(&request) => result?,
+        result = provider.load_streamed(id) => result?,
     };
 
     Ok((instrument, stamp))
