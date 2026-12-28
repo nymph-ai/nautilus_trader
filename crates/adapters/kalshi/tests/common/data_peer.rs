@@ -116,6 +116,10 @@ impl Peer {
                         let gated_request = Arc::clone(&gated_request);
 
                         pending.spawn(async move {
+                            // A client that disconnects drops reads it has only just started
+                            if stream.peek(&mut [0]).await.unwrap_or(0) == 0 {
+                                return;
+                            }
                             let request = read_headers(&mut stream).await;
                             let held = response_release.notified();
                             tokio::pin!(held);
