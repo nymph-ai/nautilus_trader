@@ -1963,10 +1963,20 @@ async fn read_instrument(
 ) -> anyhow::Result<(BinaryOption, self::lifecycle::ReadStamp)> {
     let stamp = lifecycle.begin_read();
 
+    let request = RequestInstrument::new(
+        id,
+        None,
+        None,
+        None,
+        UUID4::new(),
+        provider.clock.get_time_ns(),
+        None,
+    );
+
     let instrument = tokio::select! {
         biased;
         () = cancellation.cancelled() => anyhow::bail!("metadata refresh canceled"),
-        result = provider.load_streamed(id) => result?,
+        result = provider.load_instrument(&request) => result?,
     };
 
     Ok((instrument, stamp))

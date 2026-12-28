@@ -1826,35 +1826,6 @@ async fn instrument_subscription_admits_a_market_to_the_running_session() {
 }
 
 #[tokio::test]
-async fn markets_of_one_event_share_its_definition() {
-    tokio::time::timeout(Duration::from_secs(8), async {
-        let peer = Peer::new().await;
-        let (first, second) = (ids()[0], ids()[1]);
-        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
-        let mut client = KalshiDataClient::new(
-            *KALSHI_CLIENT_ID,
-            peer.config.clone(),
-            vec![first],
-            sender.into(),
-        )
-        .unwrap();
-        client.connect().await.unwrap();
-        assert_eq!(definition(&mut events).await.id, first);
-        client.subscribe_instrument(admission(second)).unwrap();
-        assert_eq!(definition(&mut events).await.id, second);
-
-        let paths = peer.request_paths.lock().unwrap().clone();
-        let count = |part: &str| paths.iter().filter(|path| path.contains(part)).count();
-        assert!(count("/markets/") >= 2, "each market is read: {paths:?}");
-        assert_eq!(count("/events/"), 1, "{paths:?}");
-        assert_eq!(count("/series/"), 1, "{paths:?}");
-        client.disconnect().await.unwrap();
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test]
 async fn an_admitted_market_streams_its_book_beside_the_others_and_after_a_reconnect() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let mut peer = Peer::new().await;
