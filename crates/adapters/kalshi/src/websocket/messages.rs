@@ -164,6 +164,7 @@ pub enum KalshiWsMessage {
     Error {
         id: Option<u64>,
         sid: Option<u64>,
+        seq: Option<u64>,
         msg: KalshiServerError,
     },
     OrderbookSnapshot(KalshiDataMessage),

@@ -305,6 +305,7 @@ impl BookSyncTracker {
                         id: Some(id),
                         sid,
                         msg,
+                        ..
                     },
                 ..
             } => {
@@ -2643,6 +2644,7 @@ mod tests {
                     message: KalshiWsMessage::Error {
                         id: Some(21),
                         sid: Some(7),
+                        seq: None,
                         msg: KalshiServerError {
                             code: 27,
                             msg: "rate limit exceeded".into(),

@@ -537,6 +537,11 @@ impl KalshiWsHandler {
                 seq: Some(seq),
                 ..
             }
+            | KalshiWsMessage::Error {
+                sid: Some(sid),
+                seq: Some(seq),
+                ..
+            }
             | KalshiWsMessage::Unsubscribed { sid, seq, .. } => Some((*sid, *seq)),
             _ => message
                 .data()
@@ -614,7 +619,7 @@ impl KalshiWsHandler {
                 msg,
                 ..
             } => self.acknowledge_update(id, sid, msg),
-            KalshiWsMessage::Error { id, sid, msg } => self.acknowledge_error(id, sid, msg),
+            KalshiWsMessage::Error { id, sid, msg, .. } => self.acknowledge_error(id, sid, msg),
             _ => false,
         }
     }
@@ -1277,11 +1282,17 @@ mod tests {
                 market_tickers: vec!["MARKET-A".into(), "MARKET-B".into()]
             })
         }));
-        assert!(handler.sequence(&data(4, "MARKET-A")));
-        assert!(!handler.sequence(&data(4, "MARKET-A")));
+        // A rejected snapshot request counts too: read as a gap, it asks for every book again.
+        let rejection = crate::websocket::parse::decode_frame(
+            br#"{"type":"error","id":998,"sid":7,"seq":4,"msg":{"code":1,"msg":"Unable to process message"}}"#,
+        )
+        .unwrap();
+        assert!(handler.sequence(&rejection));
+        assert!(handler.sequence(&data(5, "MARKET-A")));
+        assert!(!handler.sequence(&data(5, "MARKET-A")));
         assert!(!handler.sequence(&data(2, "MARKET-B")));
         assert!(events.try_recv().is_err());
-        assert!(handler.sequence(&data(6, "MARKET-B")));
+        assert!(handler.sequence(&data(7, "MARKET-B")));
         assert_eq!(
             events.try_recv().unwrap(),
             KalshiWsEvent::BookSequenceGap {
@@ -1289,7 +1300,7 @@ mod tests {
                 sid: 7
             }
         );
-        assert_eq!(handler.sequences.get(&7), Some(&6));
+        assert_eq!(handler.sequences.get(&7), Some(&7));
         ws_client.disconnect().await;
         peer.await.unwrap();
     }
